@@ -3,6 +3,8 @@
 #include "core/log.h"
 #include "core/scanner.h"
 
+#include <cstring>
+
 namespace eqol::slot_lock {
 
 namespace {
@@ -87,6 +89,18 @@ constexpr const char* kPatTakeItemStack =
 constexpr const char* kPatTakeItemAmount =
     "40 53 55 57 41 54 41 56 48 83 EC 60 48 8B F9 0F 57 C0 48 8D 4C 24 48 45 8B E1 0F 11 44 24 38 49";
 
+// isItemAssignedNpc (0x140D7DBE0): extracts worldNpcRegistryOffset (+0x469DF8) and getNpcSpan (0x140EB8850).
+constexpr const char* kPatIsItemAssignedNpc =
+    "48 89 5C 24 18 55 57 41 57 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 8B D9 48 8B 88 D0 00 00 00 48 8B 39 48 85 FF 74 04 48 8B 7F 38 48 8B 97 ?? ?? ?? ?? 48 8D 4C 24 20 48 89 74 24 50 4C 89 74 24 58 E8 ?? ?? ?? ??";
+constexpr size_t kNpcRegOffDispAt = 44;
+constexpr size_t kGetNpcSpanCallAt = 63;
+
+// Inside doItemSlotMainContent (0x140C108DF): extracts globalGameCtxPtr & worldItemRegistryOffset (+0x469DC8).
+constexpr const char* kPatCallUiItemRegistryRef =
+    "48 8B 05 ?? ?? ?? ?? 49 8B 0F 48 8B 90 D0 00 00 00 48 8B 12 48 85 D2 75 05 49 8B D6 EB 04 48 8B 52 38 48 8B 92 ?? ?? ?? ??";
+constexpr size_t kUiGlobalCtxDispAt = 3;
+constexpr size_t kUiItemRegOffDispAt = 37;
+
 // Call-site extractors inside already-uniquely-matched functions (100% unambiguous!).
 // Inside sortInventory:
 //   +0x8CB: 48 8D 8D B0 0E 00 00 E8 ?? ?? ?? ?? EB 6E -> txRollback (0x14041D430)
@@ -109,6 +123,11 @@ constexpr size_t kCallGetPlayerEquipOffset = 6;
 constexpr const char* kPatCallIsSlotProtDeposit =
     "48 8B D0 48 8B CF E8 ?? ?? ?? ?? 84 C0 0F 85";
 constexpr size_t kCallIsSlotProtDepositOffset = 6;
+
+//   +0x657: 48 8B 41 10 48 D1 E8 39 41 38 73 11 4C 8B C6 48 8D 54 24 ?? E8 ?? ?? ?? ?? -> txInsertOverflow (0x1403B0080)
+constexpr const char* kPatCallTxInsertOverflow =
+    "48 8B 41 10 48 D1 E8 39 41 38 73 11 4C 8B C6 48 8D 54 24 ?? E8 ?? ?? ?? ??";
+constexpr size_t kCallTxInsertOverflowOffset = 20;
 
 // Inside transferAll:
 //   +0x258: 48 8B D0 48 8B CB E8 ?? ?? ?? ?? 84 C0 0F 85 -> isSlotProtectedTransferAll
@@ -233,6 +252,9 @@ bool ResolveGameFunctions(GameFunctions& out) {
     out.isSlotProtectedDeposit = reinterpret_cast<IsSlotProtectedFn>(
         ExtractCallInRange("isSlotProtectedDeposit", out.depositOrRefill, 0x500, kPatCallIsSlotProtDeposit, kCallIsSlotProtDepositOffset)
     );
+    out.txInsertOverflow = reinterpret_cast<TxInsertOverflowFn>(
+        ExtractCallInRange("txInsertOverflow", out.depositOrRefill, 0x780, kPatCallTxInsertOverflow, kCallTxInsertOverflowOffset)
+    );
     out.isSlotProtectedTransferAll = reinterpret_cast<IsSlotProtectedFn>(
         ExtractCallInRange("isSlotProtectedTransferAll", out.transferAll, 0x380, kPatCallIsSlotProtTransferAll, kCallIsSlotProtTransferAllOffset)
     );
@@ -246,9 +268,41 @@ bool ResolveGameFunctions(GameFunctions& out) {
         ExtractCallInRange("findSpecialSlot", out.addItemToInventory, 0x350, kPatCallFindSpecialSlot, kCallFindSpecialSlotOffset)
     );
 
-    if (!out.getPlayerEquip || !out.isSlotProtectedDeposit || !out.isSlotProtectedTransferAll ||
-        !out.getSlotTransferAmount || !out.transferStackToInventory || !out.findSpecialSlot) {
+    if (!out.getPlayerEquip || !out.isSlotProtectedDeposit || !out.txInsertOverflow ||
+        !out.isSlotProtectedTransferAll || !out.getSlotTransferAmount ||
+        !out.transferStackToInventory || !out.findSpecialSlot) {
         return false;
+    }
+
+    // Optional (graceful fallback): resolve global ItemRegistry & NpcRegistry for default Summoning Staff ghost icon.
+    if (uint8_t* uiRegMatch = scanner::FindUnique(out.doItemSlotMainContent, out.doItemSlotMainContent + 0x600, kPatCallUiItemRegistryRef)) {
+        int32_t ripDisp = 0;
+        uint32_t regOff = 0;
+        std::memcpy(&ripDisp, uiRegMatch + kUiGlobalCtxDispAt, sizeof(ripDisp));
+        std::memcpy(&regOff, uiRegMatch + kUiItemRegOffDispAt, sizeof(regOff));
+        out.globalGameCtxPtr = reinterpret_cast<uint8_t**>(uiRegMatch + kUiGlobalCtxDispAt + 4 + ripDisp);
+        out.worldItemRegistryOffset = regOff;
+        const auto& mod = scanner::GetMainModule();
+        log::Info(
+            "SlotLock: uiItemRegistry               = ctx+0x%llx off=0x%x",
+            static_cast<unsigned long long>(reinterpret_cast<uint8_t*>(out.globalGameCtxPtr) - mod.imageBase),
+            out.worldItemRegistryOffset
+        );
+    }
+    if (uint8_t* npcFn = scanner::FindUniqueInText(kPatIsItemAssignedNpc)) {
+        uint32_t npcRegOff = 0;
+        std::memcpy(&npcRegOff, npcFn + kNpcRegOffDispAt, sizeof(npcRegOff));
+        uint8_t* spanFn = scanner::ResolveCallTarget(npcFn + kGetNpcSpanCallAt);
+        if (spanFn && npcRegOff != 0) {
+            out.worldNpcRegistryOffset = npcRegOff;
+            out.getNpcSpan = reinterpret_cast<GetNpcSpanFn>(spanFn);
+            const auto& mod = scanner::GetMainModule();
+            log::Info(
+                "SlotLock: getNpcSpan                   = +0x%llx npcRegOff=0x%x",
+                static_cast<unsigned long long>(spanFn - mod.imageBase),
+                out.worldNpcRegistryOffset
+            );
+        }
     }
 
     return true;

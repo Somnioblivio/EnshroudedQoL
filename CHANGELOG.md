@@ -10,6 +10,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.11] - 2026-12-06
+
+### Fixed
+- **Quick Stack Station red "chest full" animation restored:** Resolved vanilla `overflowSetInsert` (`0x1403B0080`) inside `depositOrRefill` and recorded any matching item that still has leftover unlocked player stacks when a target chest fills up (matching vanilla `0x1404195C7..0x1404195E2`, while still ignoring locked/protected player slots so they never cause false red alerts).
+- **Default Summoning Staff ghost icon:** Dynamically resolves the unassigned/default Summoning Staff `itemId` from Enshrouded's `ItemRegistry` + `NpcRegistry` (zero hardcoded IDs) and uses it when rendering empty-slot ghosts for any locked Summoning Staff slot, instead of showing whichever survivor's portrait was selected at lock time.
+
+---
+
 ## [0.1.10] - 2026-12-06
 
 ### Fixed

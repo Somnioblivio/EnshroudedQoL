@@ -253,6 +253,129 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
 // ============================================================================
 // Hook 2: doItemSlotMainContent (native faded ghost item icon when empty)
 // ============================================================================
+void* g_cachedItemRegistry = nullptr;
+uint32_t g_defaultStaffItemId = 0;
+bool g_loggedDefaultStaff = false;
+
+bool SafeGetActiveRegistries(void*& outItemReg, const void*& outNpcReg) {
+    outItemReg = nullptr;
+    outNpcReg = nullptr;
+    if (!g_fn.globalGameCtxPtr || g_fn.worldItemRegistryOffset == 0) return false;
+    __try {
+        uint8_t* ctx = *g_fn.globalGameCtxPtr;
+        if (!ctx) return false;
+        uint8_t** holder = *reinterpret_cast<uint8_t***>(ctx + 0xD0);
+        if (!holder || !*holder) return false;
+        uint8_t* worldObj = *reinterpret_cast<uint8_t**>(*holder + 0x38);
+        if (!worldObj) return false;
+        outItemReg = *reinterpret_cast<void**>(worldObj + g_fn.worldItemRegistryOffset);
+        if (g_fn.worldNpcRegistryOffset != 0) {
+            outNpcReg = *reinterpret_cast<const void**>(worldObj + g_fn.worldNpcRegistryOffset);
+        }
+        return outItemReg != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outItemReg = nullptr;
+        outNpcReg = nullptr;
+        return false;
+    }
+}
+
+uint32_t SafeScanDefaultSummoningStaff(
+    void* itemRegistry, const void* npcRegistry, uint32_t& outTotalIsNpc, uint32_t& outNpcRegCount
+) {
+    outTotalIsNpc = 0;
+    outNpcRegCount = 0;
+    if (!itemRegistry) return 0;
+    __try {
+        NpcSpan npcSpan{nullptr, 0};
+        if (npcRegistry && g_fn.getNpcSpan) {
+            g_fn.getNpcSpan(&npcSpan, npcRegistry);
+            outNpcRegCount = static_cast<uint32_t>(npcSpan.count);
+        }
+
+        // Open-addressed hash table layout at itemRegistry + 0x38 (verified in 0x140EA72B0).
+        const auto* map = static_cast<const uint8_t*>(itemRegistry) + 0x38;
+        const auto* occupied = *reinterpret_cast<const uint64_t* const*>(map + 0x08);
+        const uint64_t capacity = *reinterpret_cast<const uint64_t*>(map + 0x10);
+        const auto* keys = *reinterpret_cast<const uint32_t* const*>(map + 0x28);
+        const auto* values = *reinterpret_cast<const void* const* const*>(map + 0x40);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(map + 0x54);
+
+        if (!occupied || !keys || !values || count == 0 || capacity == 0 || capacity > 65536 ||
+            (capacity & (capacity - 1)) != 0) {
+            return 0;
+        }
+
+        uint32_t bestBoth = 0;     // IsNpc && not in NpcRegistry && placedEntity == 0
+        uint32_t bestNotNpc = 0;   // IsNpc && not in NpcRegistry
+        uint32_t bestNoPlace = 0;  // IsNpc && placedEntity == 0
+
+        for (uint64_t i = 0; i < capacity; ++i) {
+            if (((occupied[i >> 6] >> (i & 63u)) & 1ULL) == 0) continue;
+            const void* info = values[i];
+            if (!info || !ItemInfoIsNpcSummoner(info)) continue;
+
+            const uint32_t id = keys[i];
+            ++outTotalIsNpc;
+
+            bool inNpcReg = false;
+            if (npcSpan.data && npcSpan.count > 0 && npcSpan.count <= 4096) {
+                for (uint64_t n = 0; n < npcSpan.count; ++n) {
+                    const uint32_t npcItemId = *reinterpret_cast<const uint32_t*>(npcSpan.data + n * 0x88 + 0x24);
+                    if (npcItemId == id) {
+                        inNpcReg = true;
+                        break;
+                    }
+                }
+            }
+
+            const bool nullPlaced = ItemInfoPlacedEntityIsNull(info);
+            if (!inNpcReg && nullPlaced && bestBoth == 0) bestBoth = id;
+            if (!inNpcReg && bestNotNpc == 0) bestNotNpc = id;
+            if (nullPlaced && bestNoPlace == 0) bestNoPlace = id;
+        }
+
+        if (bestBoth != 0) return bestBoth;
+        if (bestNotNpc != 0) return bestNotNpc;
+        return bestNoPlace;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+uint32_t ResolveGhostDisplayItemId(uint32_t pinnedItemId) {
+    if (pinnedItemId == 0 || !g_fn.getItemInfo) return pinnedItemId;
+
+    void* itemReg = nullptr;
+    const void* npcReg = nullptr;
+    if (!SafeGetActiveRegistries(itemReg, npcReg)) return pinnedItemId;
+
+    bool isNpcItem = false;
+    __try {
+        const void* info = g_fn.getItemInfo(pinnedItemId, itemReg);
+        isNpcItem = ItemInfoIsNpcSummoner(info);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return pinnedItemId;
+    }
+    if (!isNpcItem) return pinnedItemId;
+
+    if (itemReg != g_cachedItemRegistry) {
+        g_cachedItemRegistry = itemReg;
+        uint32_t totalIsNpc = 0;
+        uint32_t npcRegCount = 0;
+        g_defaultStaffItemId = SafeScanDefaultSummoningStaff(itemReg, npcReg, totalIsNpc, npcRegCount);
+        if (!g_loggedDefaultStaff) {
+            g_loggedDefaultStaff = true;
+            log::Info(
+                "SlotLock: default Summoning Staff ghost itemId=%u (total IsNpc=%u, npcRegistry=%u)",
+                g_defaultStaffItemId, totalIsNpc, npcRegCount
+            );
+        }
+    }
+
+    return (g_defaultStaffItemId != 0) ? g_defaultStaffItemId : pinnedItemId;
+}
+
 void Hook_DoItemSlotMainContent(SlotParams* params, void* visualState, void* displayInfo) {
     const auto& cfg = GetConfig();
     if (cfg.ghostOpacity > 0.01f && params && params->data) {
@@ -262,7 +385,7 @@ void Hook_DoItemSlotMainContent(SlotParams* params, void* visualState, void* dis
             if (SlotStore::Instance().LookupForUi(data->chunkEntityId, data->slotIndex, pinnedItemId) &&
                 pinnedItemId != 0) {
                 ItemSlotData ghostData = *data;
-                ghostData.itemId = pinnedItemId;
+                ghostData.itemId = ResolveGhostDisplayItemId(pinnedItemId);
                 ghostData.pide = 0;
                 ghostData.amount = 0;
                 // Clear durability / overlay flags inside rest[] (offsets 0x34 and 0x3B in ItemSlotData)
@@ -603,6 +726,18 @@ TransferResult* DepositOrRefillImpl(
         return 0;
     };
 
+    // Records an itemId into Quick Stack Station's overflowItemSet (matches vanilla 0x1404195C7..0x1404195E2)
+    // so Quick Stack Stations trigger their red "chest full" animation when leftover unlocked items couldn't fit.
+    auto markOverflowItem = [&](const void* itemInfo) {
+        if (!isSourcePlayer || !depositedSet || !itemInfo || !g_fn.txInsertOverflow) return;
+        const uint64_t cap = *reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(depositedSet) + 0x10);
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(depositedSet) + 0x38);
+        if (cnt < static_cast<uint32_t>(cap >> 1)) {
+            uint16_t outInserted = 0;
+            g_fn.txInsertOverflow(depositedSet, &outInserted, itemInfo);
+        }
+    };
+
     uint32_t totalMoved = 0;
 
     // ------------------------------------------------------------------------
@@ -631,7 +766,6 @@ TransferResult* DepositOrRefillImpl(
                 const void* itemInfo = g_fn.getItemInfo(pinnedId, itemRegistry);
                 if (!itemInfo) continue;
                 const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
-                if (slots[s].amount >= maxStack) continue;
 
                 const uint64_t dstSlotId = MakeSlotId(dstChunkId, s);
                 bool recordedDeposited = false;
@@ -654,6 +788,12 @@ TransferResult* DepositOrRefillImpl(
                     }
                     totalMoved += step.count;
                     if (step.count == 0) break;
+                }
+
+                if (isSourcePlayer && depositedSet && slots[s].amount >= maxStack &&
+                    !SlotIdIsNull(findMatchingSourceSlot(pinnedId)) &&
+                    SlotIdIsNull(findTargetOverflowSlot(pinnedId, itemInfo))) {
+                    markOverflowItem(itemInfo);
                 }
             }
         }
@@ -725,6 +865,12 @@ TransferResult* DepositOrRefillImpl(
                 } else if (!isSourcePlayer && slots[s].amount >= maxStack) {
                     break;
                 }
+            }
+
+            // If target chest ran out of room while the player still has leftover unlocked stacks of this item,
+            // notify Quick Stack Station's overflowItemSet so it plays the red "chest full" animation!
+            if (isSourcePlayer && depositedSet && !SlotIdIsNull(findMatchingSourceSlot(itemId))) {
+                markOverflowItem(itemInfo);
             }
         }
     }

@@ -80,6 +80,7 @@ def main():
         ("kPatCallSortCommit",            "kPatSortInventory",     0xB00, 7),
         ("kPatCallGetPlayerEquipInDeposit", "kPatDepositOrRefill", 0x200, 6),
         ("kPatCallIsSlotProtDeposit",     "kPatDepositOrRefill",   0x500, 6),
+        ("kPatCallTxInsertOverflow",      "kPatDepositOrRefill",   0x780, 20),
         ("kPatCallIsSlotProtTransferAll", "kPatTransferAll",       0x380, 6),
         ("kPatCallGetTransferAmount",     "kPatTransferAll",       0x550, 7),
         ("kPatCallTransferStackToInv",    "kPatTransferAll",       0x550, 5),
@@ -108,6 +109,16 @@ def main():
         all_ok &= ok
         status = "OK" if ok else f"FAIL ({len(hits)} hits)"
         print(f"  [{status:14s}] {pat_name:32s} -> {target_str}")
+
+    # Verify non-call sub-patterns (e.g. kPatCallUiItemRegistryRef inside doItemSlotMainContent)
+    if "kPatCallUiItemRegistryRef" in gi_pats and "kPatDoItemSlotMainContent" in fn_addrs:
+        start = fn_addrs["kPatDoItemSlotMainContent"]
+        hits = find_pattern(text[start : start + 0x600], gi_pats["kPatCallUiItemRegistryRef"])
+        ok = len(hits) == 1
+        all_ok &= ok
+        va_str = hex(image_base + text_va + start + hits[0]) if ok else "NONE"
+        status = "OK" if ok else f"FAIL ({len(hits)} hits)"
+        print(f"  [{status:14s}] {'kPatCallUiItemRegistryRef':32s} -> {va_str}")
 
     if not all_ok:
         print("\n[FAILED] One or more patterns did not verify uniquely!")

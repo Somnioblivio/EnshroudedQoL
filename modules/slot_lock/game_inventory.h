@@ -165,6 +165,12 @@ using GetPlayerEquipFn = const void* (*)(void* worldCtx, void* equipStorage, uin
 using IsPlayerEquipFn = bool (*)(const void* equip);
 using IsSlotProtectedFn = bool (*)(uint64_t slotId, const void* equip);
 using TxAddDepositedFn = void (*)(void* depositedSet, const void* itemInfo);
+using TxInsertOverflowFn = void* (*)(void* overflowSet, uint16_t* outInserted, const void* itemInfo);
+struct NpcSpan {
+    const uint8_t* data;
+    uint64_t count;
+};
+using GetNpcSpanFn = NpcSpan* (*)(NpcSpan* out, const void* npcRegistry);
 using FindSpecialSlotFn = uint64_t (*)(void* tx, void* chunkSpan, uint32_t targetEntityId, const void* itemInfo, uint8_t flags);
 using ResolveItemCategoryFn = uint8_t (*)(uint8_t itemType);
 using TransferStackToInventoryFn = TransferResult* (*)(
@@ -206,6 +212,8 @@ struct GameFunctions {
     IsSlotProtectedFn isSlotProtectedDeposit = nullptr;
     IsSlotProtectedFn isSlotProtectedTransferAll = nullptr;
     TxAddDepositedFn txAddDeposited = nullptr;
+    TxInsertOverflowFn txInsertOverflow = nullptr;
+    GetNpcSpanFn getNpcSpan = nullptr;
     FindSpecialSlotFn findSpecialSlot = nullptr;
     ResolveItemCategoryFn resolveItemCategory = nullptr;
     TransferStackToInventoryFn transferStackToInventory = nullptr;
@@ -214,6 +222,11 @@ struct GameFunctions {
     TakeItemStackFn takeItemStack = nullptr;
     MakeSlotKeyFn makeSlotKey = nullptr;
     TxFinishFn txCommit = nullptr;
+
+    // UI/global context pointers for ItemRegistry & NpcRegistry lookup (extracted from code)
+    uint8_t** globalGameCtxPtr = nullptr;
+    uint32_t worldItemRegistryOffset = 0;
+    uint32_t worldNpcRegistryOffset = 0;
 };
 
 bool ResolveGameFunctions(GameFunctions& out);
@@ -241,6 +254,13 @@ inline bool ItemInfoIsNonStackableFlag(const void* itemInfo) {
 
 inline bool ItemInfoIsNpcSummoner(const void* itemInfo) {
     return (ItemInfoFlags(itemInfo) & 0x00000100u) != 0; // keen::ItemFlag::IsNpc (bit 8)
+}
+
+// keen::ItemInfo::equipment (+0x104) -> EquipmentSetup::placedEntity (+0x2C0) = ItemInfo + 0x3C4 (16-byte GUID).
+inline bool ItemInfoPlacedEntityIsNull(const void* itemInfo) {
+    if (!itemInfo) return false;
+    const auto* p = static_cast<const uint64_t*>(static_cast<const void*>(static_cast<const uint8_t*>(itemInfo) + 0x3C4));
+    return p[0] == 0 && p[1] == 0;
 }
 
 inline void* TxItemRegistry(void* tx) {

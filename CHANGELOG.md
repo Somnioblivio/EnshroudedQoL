@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.10] - 2026-12-06
+
+### Fixed
+- **True root cause of post-restart player backpack lock mismatch (`keen::ecs::SlotSelection` vs `keen::ecs::Equipment`):** `ResolvePersistentSlot` previously queried `keen::ecs::Equipment` (`0x633BFBC9`, visual/impact equipment) when called from UI (`ToggleSlot` / `LookupForUi`), where `+0xA0/+0xA4` held unrelated `equipmentImpacts` bytes instead of `actionbarEntityIds`. That caused UI calls to never filter out the 2 actionbar chunks (saving bottom-row slots as `player:bag8:*`), while inv-action hooks passed the real `SlotSelection` pointer from `getPlayerEquip` (which properly filtered the 2 actionbars and resolved the exact same row as `player:bag6:*`). Switched `ecs::types` to `keen::ecs::SlotSelection` (`0x34BC3E2F`) so UI and inv actions always produce identical player keys (`player:bar0:*`, `player:bar1:*`, `player:bag0..6:*`) before and after restarts.
+
+---
+
 ## [0.1.9] - 2026-12-06
 
 ### Fixed

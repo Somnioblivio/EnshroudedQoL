@@ -170,10 +170,10 @@ ResolvedSlotIdentity ResolvePersistentSlot(
     if (owner == 0) return res;
     res.ownerEntityId = owner;
 
-    // Check if owner is a player via Equipment component (either passed in or queried).
+    // Check if owner is a player via SlotSelection component (actionbarEntityIds at +0xA0/+0xA4).
     const void* equip = playerEquipmentOpt;
     if (!equip) {
-        equip = SafeGetComponentImpl(world, types::kEquipment, owner);
+        equip = SafeGetComponentImpl(world, types::kSlotSelection, owner);
     }
 
     uint32_t bar0 = 0;

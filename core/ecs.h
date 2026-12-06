@@ -23,7 +23,7 @@ constexpr uint32_t kInventoryEmptyState = Fnv1a32("keen::ecs::InventoryEmptyStat
 constexpr uint32_t kOwnerRelationship   = Fnv1a32("keen::ecs::OwnerRelationship");   // 0xD7361788
 constexpr uint32_t kCurrentTransform    = Fnv1a32("keen::ecs::CurrentTransform");    // 0x027AC564
 constexpr uint32_t kStaticTransform     = Fnv1a32("keen::ecs::StaticTransform");     // 0x5458E4A3
-constexpr uint32_t kEquipment           = Fnv1a32("keen::ecs::Equipment");           // 0x633BFBC9
+constexpr uint32_t kSlotSelection       = Fnv1a32("keen::ecs::SlotSelection");       // 0x34BC3E2F (actionbarEntityIds at +0xA0)
 } // namespace types
 
 // Matches keen::ecs::InventorySetup layout verified in getSlotLinks (0x140EA8E10) & depositOrRefill (0x140418F70).

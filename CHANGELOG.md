@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.4] - 2026-12-06
+
+### Fixed
+- **Middle-click now targets the slot under the mouse cursor instead of the selected/focused slot:** `ItemSlotResult+0x10` is Enshrouded's UI focus/selected slot flag (`isFocused`), while `ItemSlotResult+0x13` (`isMouseHovered`, set by `0x140D81C10`) is pure mouse cursor hover. Switched `Hook_DoItemSlot` to use `isMouseHovered || isMouseOver` (`+0x13` / `+0x12`), so hovering any slot (occupied or empty, selected or unselected) and middle-clicking locks/unlocks that exact slot immediately without clicking to select it first.
+
+---
+
 ## [0.1.3] - 2026-12-06
 
 ### Fixed

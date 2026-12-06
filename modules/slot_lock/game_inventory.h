@@ -116,11 +116,14 @@ struct SlotParams {
     uint8_t  tail[0x2C];    // +0x94..0xBF
 };
 
-// Return value of doItemSlot (0x20 bytes).
+// Return value of doItemSlot (0x20 bytes, verified in doItemSlot 0x140C0F870).
 struct ItemSlotResult {
-    float    rect[4];       // +0x00 {x, y, w, h}
-    uint8_t  isHovered;     // +0x10
-    uint8_t  flags[15];     // +0x11..0x1F
+    float    rect[4];        // +0x00 {x, y, w, h}
+    uint8_t  isFocused;      // +0x10 ([rsp+48h]) active UI focus / selected slot
+    uint8_t  pad11;          // +0x11 ([rsp+49h])
+    uint8_t  isMouseOver;    // +0x12 ([rsp+4Ah]) cursor hit-test (gated by non-empty flag)
+    uint8_t  isMouseHovered; // +0x13 ([rsp+4Bh]) pure mouse cursor hover (works on empty & unselected slots!)
+    uint8_t  flags[12];      // +0x14..0x1F
 };
 #pragma pack(pop)
 

@@ -70,7 +70,7 @@ void BootSuite(HMODULE selfModule) {
     }
 
     eqol::log::Init(eqol::config::GetDataDir() + L"\\EnshroudedQoL.log");
-    eqol::log::Info("=== EnshroudedQoL v0.1.3 starting (proxy: powrprof.dll) ===");
+    eqol::log::Info("=== EnshroudedQoL v0.1.4 starting (proxy: powrprof.dll) ===");
 
     if (!eqol::scanner::Init()) {
         eqol::log::Error("Failed to locate main executable .text section; suite inactive");

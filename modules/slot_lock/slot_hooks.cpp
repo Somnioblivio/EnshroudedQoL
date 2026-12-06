@@ -101,7 +101,7 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
     }
 
     if (g_pendingToggleQpc != 0 && (nowMs - g_pendingToggleQpc) <= 120) {
-        if (res && res->isHovered && params && params->data) {
+        if (res && (res->isMouseHovered || res->isMouseOver) && params && params->data) {
             const uint32_t chunkId = params->data->chunkEntityId;
             const uint8_t slotIdx = params->data->slotIndex;
             const uint32_t itemId = params->data->itemId;

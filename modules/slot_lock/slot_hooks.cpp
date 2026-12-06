@@ -47,7 +47,6 @@ struct UiSlotRef {
 
 struct UiFrameSnapshot {
     UiSlotRef hovered{};
-    UiSlotRef selected{};
     uint32_t draggedItemId = 0;
     uint64_t startMs = 0;
 };
@@ -91,48 +90,13 @@ uint32_t SafeReadDraggedItemId(const void* uiState) {
 }
 
 void ExecuteSlotToggle(const UiFrameSnapshot& snap) {
-    UiSlotRef target{};
-    uint32_t effectiveItemId = 0;
-    const char* reason = "hover";
+    // Strictly hover-only: ignore whichever slot happens to be selected/focused.
+    if (!snap.hovered.valid) return;
 
-    auto isSlotLockedUi = [](const UiSlotRef& s) -> bool {
-        if (!s.valid) return false;
-        uint32_t pinned = 0;
-        return SlotStore::Instance().LookupForUi(s.chunkId, s.slotIdx, pinned) && pinned != 0;
-    };
-
-    // Priority 1: Dragging an item (LMB click/drag) + hovering a slot -> lock/toggle hovered slot to dragged item!
-    if (snap.draggedItemId != 0 && snap.hovered.valid) {
-        target = snap.hovered;
-        effectiveItemId = snap.draggedItemId;
-        reason = "drag-hover";
-    }
-    // Priority 2: Hovering an EMPTY LOCKED slot -> immediately clear its lock even if another slot is selected!
-    else if (snap.hovered.valid && snap.hovered.itemId == 0 && isSlotLockedUi(snap.hovered)) {
-        target = snap.hovered;
-        effectiveItemId = 0;
-        reason = "hover-clear-empty";
-    }
-    // Priority 3: Actively selected/focused slot with an item -> lock/unlock the selected slot first!
-    else if (snap.selected.valid && snap.selected.itemId != 0) {
-        target = snap.selected;
-        effectiveItemId = snap.selected.itemId;
-        reason = "selected";
-    }
-    // Priority 4: Hovered slot fallback (locks occupied hovered slot or clears locked hovered slot; no-op on empty unlocked).
-    else if (snap.hovered.valid) {
-        target = snap.hovered;
-        effectiveItemId = snap.hovered.itemId;
-        reason = "hover";
-    }
-    // Priority 5: Selected empty locked slot fallback.
-    else if (snap.selected.valid && isSlotLockedUi(snap.selected)) {
-        target = snap.selected;
-        effectiveItemId = 0;
-        reason = "selected-clear-empty";
-    }
-
-    if (!target.valid) return;
+    const UiSlotRef& target = snap.hovered;
+    const bool usingDrag = (snap.draggedItemId != 0);
+    const uint32_t effectiveItemId = usingDrag ? snap.draggedItemId : target.itemId;
+    const char* reason = usingDrag ? "drag-hover" : "hover";
 
     auto tr = SlotStore::Instance().ToggleSlot(target.chunkId, target.slotIdx, effectiveItemId);
     if (tr.changed) {
@@ -210,9 +174,6 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
             if (res->isMouseHovered || res->isMouseOver) {
                 g_curFrame.hovered = UiSlotRef{true, chunkId, slotIdx, itemId};
             }
-            if (res->isFocused) {
-                g_curFrame.selected = UiSlotRef{true, chunkId, slotIdx, itemId};
-            }
         }
     }
 
@@ -225,7 +186,6 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
                                        ? g_lastCompleteFrame
                                        : g_curFrame;
             if (g_curFrame.hovered.valid) snap.hovered = g_curFrame.hovered;
-            if (g_curFrame.selected.valid) snap.selected = g_curFrame.selected;
             if (g_curFrame.draggedItemId != 0) snap.draggedItemId = g_curFrame.draggedItemId;
             ExecuteSlotToggle(snap);
         }

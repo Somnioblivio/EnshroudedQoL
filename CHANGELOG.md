@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.6] - 2026-12-06
+
+### Changed
+- **Strictly hover-only middle-click targeting (rolled back selected-slot priority):** Middle-click now acts **only** on the slot under the mouse cursor and completely ignores whichever slot is selected/focused. Keeps drag-to-lock (dragging an item + middle-clicking a hovered slot locks it to the dragged item) and empty-locked-slot clearing on hover.
+
+---
+
 ## [0.1.5] - 2026-12-06
 
 ### Added

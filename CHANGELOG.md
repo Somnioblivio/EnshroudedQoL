@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.7] - 2026-12-06
+
+### Fixed
+- **Drag-to-lock now locks the destination slot instead of the drag-source slot:** During an LMB drag, `isMouseHovered` (`+0x13`) remains captured on the drag-source widget while `isMouseOver` (`+0x12`, geometric hit-test `0x1411D5920`) tracks the slot physically under the mouse cursor. `Hook_DoItemSlot` now tracks `mouseOver` and `mouseHovered` separately, preferring `mouseOver` first and refusing to fall back to the captured drag-source slot while dragging.
+
+---
+
 ## [0.1.6] - 2026-12-06
 
 ### Changed

@@ -45,9 +45,16 @@ struct UiSlotRef {
     uint32_t itemId = 0;
 };
 
+struct DragInfo {
+    uint32_t itemId = 0;
+    uint32_t srcChunkId = 0;
+    uint8_t srcSlotIdx = 0;
+};
+
 struct UiFrameSnapshot {
-    UiSlotRef hovered{};
-    uint32_t draggedItemId = 0;
+    UiSlotRef mouseOver{};     // +0x12: geometric cursor hit-test (true destination slot during LMB drag!)
+    UiSlotRef mouseHovered{};  // +0x13: widget hover (stays captured on drag-source during LMB drag)
+    DragInfo drag{};
     uint64_t startMs = 0;
 };
 
@@ -68,8 +75,9 @@ uint64_t NowQpcMs() {
 }
 
 // Reads active LMB/split drag state from doItemSlot's uiState (verified in doItemSlot 0x140C10438 & 0x140D62FB0).
-uint32_t SafeReadDraggedItemId(const void* uiState) {
-    if (!uiState) return 0;
+DragInfo SafeReadDragInfo(const void* uiState) {
+    DragInfo info{};
+    if (!uiState) return info;
     __try {
         const auto* b = static_cast<const uint8_t*>(uiState);
         uint32_t srcChunk = 0;
@@ -81,21 +89,37 @@ uint32_t SafeReadDraggedItemId(const void* uiState) {
         std::memcpy(&itemId,   b + 0x144, sizeof(itemId));
         std::memcpy(&amount,   b + 0x184, sizeof(amount));
         if ((srcChunk != 0 || srcIdx != 0) && itemId != 0 && amount > 0) {
-            return itemId;
+            info.itemId = itemId;
+            info.srcChunkId = srcChunk;
+            info.srcSlotIdx = srcIdx;
         }
-        return 0;
+        return info;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+        return info;
     }
 }
 
 void ExecuteSlotToggle(const UiFrameSnapshot& snap) {
-    // Strictly hover-only: ignore whichever slot happens to be selected/focused.
-    if (!snap.hovered.valid) return;
+    const bool usingDrag = (snap.drag.itemId != 0);
 
-    const UiSlotRef& target = snap.hovered;
-    const bool usingDrag = (snap.draggedItemId != 0);
-    const uint32_t effectiveItemId = usingDrag ? snap.draggedItemId : target.itemId;
+    // Prefer geometric cursor hit-test (+0x12 mouseOver), which tracks the actual destination slot
+    // during LMB drag while +0x13 (mouseHovered) stays captured on the drag-source slot.
+    UiSlotRef target{};
+    if (snap.mouseOver.valid) {
+        target = snap.mouseOver;
+    } else if (snap.mouseHovered.valid) {
+        // While dragging, never fall back to the captured drag-source slot if cursor is not over a slot.
+        if (usingDrag &&
+            snap.mouseHovered.chunkId == snap.drag.srcChunkId &&
+            snap.mouseHovered.slotIdx == snap.drag.srcSlotIdx) {
+            return;
+        }
+        target = snap.mouseHovered;
+    }
+
+    if (!target.valid) return;
+
+    const uint32_t effectiveItemId = usingDrag ? snap.drag.itemId : target.itemId;
     const char* reason = usingDrag ? "drag-hover" : "hover";
 
     auto tr = SlotStore::Instance().ToggleSlot(target.chunkId, target.slotIdx, effectiveItemId);
@@ -162,8 +186,8 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
         g_curFrame.startMs = nowMs;
     }
 
-    if (uiState && g_curFrame.draggedItemId == 0) {
-        g_curFrame.draggedItemId = SafeReadDraggedItemId(uiState);
+    if (uiState && g_curFrame.drag.itemId == 0) {
+        g_curFrame.drag = SafeReadDragInfo(uiState);
     }
 
     if (res && params && params->data) {
@@ -171,8 +195,11 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
         const uint8_t slotIdx = params->data->slotIndex;
         const uint32_t itemId = params->data->itemId;
         if (chunkId != 0 && slotIdx < 8) {
-            if (res->isMouseHovered || res->isMouseOver) {
-                g_curFrame.hovered = UiSlotRef{true, chunkId, slotIdx, itemId};
+            if (res->isMouseOver) {
+                g_curFrame.mouseOver = UiSlotRef{true, chunkId, slotIdx, itemId};
+            }
+            if (res->isMouseHovered) {
+                g_curFrame.mouseHovered = UiSlotRef{true, chunkId, slotIdx, itemId};
             }
         }
     }
@@ -185,8 +212,9 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
             UiFrameSnapshot snap = (g_lastCompleteFrame.startMs != 0 && (nowMs - g_lastCompleteFrame.startMs) <= 150)
                                        ? g_lastCompleteFrame
                                        : g_curFrame;
-            if (g_curFrame.hovered.valid) snap.hovered = g_curFrame.hovered;
-            if (g_curFrame.draggedItemId != 0) snap.draggedItemId = g_curFrame.draggedItemId;
+            if (g_curFrame.mouseOver.valid) snap.mouseOver = g_curFrame.mouseOver;
+            if (g_curFrame.mouseHovered.valid) snap.mouseHovered = g_curFrame.mouseHovered;
+            if (g_curFrame.drag.itemId != 0) snap.drag = g_curFrame.drag;
             ExecuteSlotToggle(snap);
         }
     }

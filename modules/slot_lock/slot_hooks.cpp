@@ -55,6 +55,7 @@ uint64_t NowQpcMs() {
 // Thread-local state for sortInventory (runs on simulation thread)
 struct SortContext {
     bool active = false;
+    bool consolidated = false;
     uint8_t* world = nullptr;
     std::vector<uint64_t> unlockedSlots;
     size_t putCursor = 0;
@@ -173,6 +174,92 @@ void Hook_SortInventory(void* worldCtx, void* actionCtx) {
     g_sortCtx = std::move(prev);
 }
 
+void FilterOutActionbarChunks(ChunkArray64& arr, const void* equip);
+
+// Pre-sort consolidation: pulls matching items from UNLOCKED slots in the same inventory
+// into any empty or partial LOCKED slots reserved for that item before vanilla Sort runs.
+void ConsolidateLockedSlotsForSort(void* tx, uint8_t* world, uint32_t sampleChunkId) {
+    if (!tx || !world || sampleChunkId == 0) return;
+
+    const uint32_t ownerEntityId = ecs::ResolveOwnerEntity(world, sampleChunkId);
+    if (ownerEntityId == 0) return;
+
+    auto* inv = static_cast<ecs::InventoryComponent*>(
+        ecs::GetComponent(world, ecs::types::kInventorySetup, ownerEntityId)
+    );
+    if (!inv || !inv->initialized) return;
+
+    ChunkArray64 chunks{};
+    g_fn.collectChunks(&chunks, tx, inv);
+    if (chunks.count == 0) return;
+
+    void* worldCtx = *reinterpret_cast<void**>(tx);
+    const void* equip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), ownerEntityId);
+    // Match vanilla sortInventory: never touch player actionbar chunks during Sort.
+    if (g_fn.isPlayerEquip(equip)) {
+        FilterOutActionbarChunks(chunks, equip);
+    }
+
+    void* itemRegistry = TxItemRegistry(tx);
+
+    auto findUnlockedSourceSlot = [&](uint32_t itemId) -> uint64_t {
+        for (uint64_t c = 0; c < chunks.count; ++c) {
+            SlotEntry* slots = chunks.data[c].slots;
+            if (!slots) continue;
+            const uint32_t cid = chunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8; ++s) {
+                if (slots[s].itemId == itemId && slots[s].amount > 0) {
+                    if (!SlotStore::Instance().IsSlotLocked(world, cid, s, nullptr, nullptr, equip)) {
+                        return MakeSlotId(cid, s);
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+
+    for (uint64_t c = 0; c < chunks.count; ++c) {
+        SlotEntry* slots = chunks.data[c].slots;
+        if (!slots) continue;
+        const uint32_t dstChunkId = chunks.data[c].chunkEntityId;
+        for (uint8_t s = 0; s < 8; ++s) {
+            uint32_t pinnedId = 0;
+            if (!SlotStore::Instance().IsSlotLocked(world, dstChunkId, s, &pinnedId, nullptr, equip) ||
+                pinnedId == 0) {
+                continue;
+            }
+
+            // Leave manually overridden (mismatched) items untouched.
+            if (slots[s].amount > 0 && slots[s].itemId != pinnedId) {
+                continue;
+            }
+
+            const void* itemInfo = g_fn.getItemInfo(pinnedId, itemRegistry);
+            if (!itemInfo) continue;
+            const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+            if (slots[s].amount >= maxStack) continue;
+
+            const uint64_t dstSlotId = MakeSlotId(dstChunkId, s);
+            for (int guard = 0; guard < 128 && slots[s].amount < maxStack; ++guard) {
+                const uint64_t srcSlotId = findUnlockedSourceSlot(pinnedId);
+                if (SlotIdIsNull(srcSlotId)) break;
+
+                TransferResult step{};
+                g_fn.transferSlotToSlot(&step, tx, dstSlotId, srcSlotId, 0);
+                if (step.status != 0 || step.count == 0) break;
+            }
+        }
+    }
+}
+
+void SafeConsolidateLockedSlotsForSort(void* tx, uint8_t* world, uint32_t sampleChunkId) {
+    __try {
+        ConsolidateLockedSlotsForSort(tx, world, sampleChunkId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("SlotLock: exception during pre-sort locked consolidation");
+    }
+}
+
 TakeStackResult* Hook_SortTakeItemStack(TakeStackResult* out, void* tx, uint64_t slotId, uint32_t mode, uint8_t flag) {
     if (g_sortCtx.active && out) {
         if (!g_sortCtx.world) {
@@ -182,6 +269,12 @@ TakeStackResult* Hook_SortTakeItemStack(TakeStackResult* out, void* tx, uint64_t
 
         const uint32_t chunkId = SlotIdChunk(slotId);
         const uint8_t slotIdx = SlotIdIndex(slotId);
+
+        if (!g_sortCtx.consolidated && g_sortCtx.world) {
+            g_sortCtx.consolidated = true;
+            SafeConsolidateLockedSlotsForSort(tx, g_sortCtx.world, chunkId);
+        }
+
         if (SlotStore::Instance().IsSlotLocked(g_sortCtx.world, chunkId, slotIdx)) {
             // Skip locked slot completely: do NOT take its item and do NOT include it as a put target.
             *out = {};

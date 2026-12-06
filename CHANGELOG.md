@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.2] - 2026-12-06
+
+### Fixed
+- **Sort (`T`) now prioritizes filling locked slots first:** Before vanilla sort runs, an atomic pre-sort consolidation pass inside the same inventory transaction pulls matching items from unlocked slots in that container into any empty or partial locked slots reserved for that item (while still skipping player hotbar chunks and leaving manually placed mismatched items untouched). Remaining unlocked items then sort normally around locked slots.
+
+---
+
 ## [0.1.1] - 2026-12-06
 
 ### Fixed

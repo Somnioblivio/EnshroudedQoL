@@ -130,6 +130,7 @@ struct ItemSlotResult {
 // Function pointer typedefs for Enshrouded 1.0.2.x inventory & UI functions.
 using DoItemSlotFn = ItemSlotResult* (*)(ItemSlotResult* out, SlotParams* params, void* arg3, void* uiState);
 using DoItemSlotMainContentFn = void (*)(SlotParams* params, void* visualState, void* displayInfo);
+using GetUiCursorPosFn = float* (*)(float* outPos, void* widget);
 
 using SortInventoryFn = void (*)(void* worldCtx, void* actionCtx);
 using TakeItemStackFn = TakeStackResult* (*)(TakeStackResult* out, void* tx, uint64_t slotId, uint32_t mode, uint8_t flag);
@@ -180,6 +181,7 @@ struct GameFunctions {
     // Primary hook targets
     uint8_t* doItemSlot = nullptr;
     uint8_t* doItemSlotMainContent = nullptr;
+    uint8_t* getUiCursorPos = nullptr;
     uint8_t* sortInventory = nullptr;
     uint8_t* sortTakeCallSite = nullptr;
     uint8_t* sortPutSlotKeyCallSite = nullptr;

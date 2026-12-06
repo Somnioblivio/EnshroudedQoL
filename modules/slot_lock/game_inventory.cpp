@@ -16,6 +16,9 @@ constexpr const char* kPatDoItemSlot =
 constexpr const char* kPatDoItemSlotMainContent =
     "48 8B C4 55 41 57 48 8D A8 ?? ?? FF FF 48 81 EC ?? ?? 00 00 48 89 58 E8 4C 8B F9 4C 89 60 D0 48 8D 8D";
 
+constexpr const char* kPatGetUiCursorPos =
+    "4C 8B 42 50 49 8B 40 18 F3 41 0F 10 48 2C 0F 28 C1 F3 0F 59 80 ?? ?? ?? ?? F3 0F 59 88 ?? ?? ?? ?? 48 8B C1 F3 41 0F 58 40 30";
+
 constexpr const char* kPatSortInventory =
     "48 89 4C 24 08 55 53 57 41 56 48 8D AC 24 ?? ?? FF FF B8 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 2B E0 48 8B 5A 10 4C 8B F2";
 
@@ -163,6 +166,7 @@ bool ResolveGameFunctions(GameFunctions& out) {
 
     out.doItemSlot                = RequireUnique("doItemSlot",                kPatDoItemSlot);
     out.doItemSlotMainContent     = RequireUnique("doItemSlotMainContent",     kPatDoItemSlotMainContent);
+    out.getUiCursorPos            = RequireUnique("getUiCursorPos",            kPatGetUiCursorPos);
     out.sortInventory             = RequireUnique("sortInventory",             kPatSortInventory);
     out.depositOrRefill           = RequireUnique("depositOrRefill",           kPatDepositOrRefill);
     out.transferAll               = RequireUnique("transferAll",               kPatTransferAll);
@@ -184,7 +188,7 @@ bool ResolveGameFunctions(GameFunctions& out) {
     out.takeItemStack         = reinterpret_cast<TakeItemStackFn>(RequireUnique("takeItemStack", kPatTakeItemStack));
     out.takeItemAmount        = reinterpret_cast<TakeItemAmountFn>(RequireUnique("takeItemAmount", kPatTakeItemAmount));
 
-    if (!out.doItemSlot || !out.doItemSlotMainContent || !out.sortInventory ||
+    if (!out.doItemSlot || !out.doItemSlotMainContent || !out.getUiCursorPos || !out.sortInventory ||
         !out.depositOrRefill || !out.transferAll || !out.addItemToInventory ||
         !out.quickMoveActionbarStorage || !out.getComponent ||
         !out.collectChunks || !out.collectSortedChunks || !out.transferSlotToSlot ||

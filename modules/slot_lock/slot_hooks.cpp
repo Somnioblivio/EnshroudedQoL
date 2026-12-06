@@ -21,6 +21,7 @@ input::HotkeyTracker g_hotkeyTracker;
 // Original trampoline pointers for MinHook detours
 DoItemSlotFn                 g_origDoItemSlot = nullptr;
 DoItemSlotMainContentFn      g_origDoItemSlotMainContent = nullptr;
+GetUiCursorPosFn             g_origGetUiCursorPos = nullptr;
 SortInventoryFn              g_origSortInventory = nullptr;
 DepositOrRefillFn            g_origDepositOrRefill = nullptr;
 TransferAllFn                g_origTransferAll = nullptr;
@@ -52,8 +53,9 @@ struct DragInfo {
 };
 
 struct UiFrameSnapshot {
-    UiSlotRef mouseOver{};     // +0x12: geometric cursor hit-test (true destination slot during LMB drag!)
-    UiSlotRef mouseHovered{};  // +0x13: widget hover (stays captured on drag-source during LMB drag)
+    UiSlotRef cursorSlot{};    // Pure geometric rect hit-test vs Enshrouded's UI cursor (immune to drag capture!)
+    UiSlotRef mouseOver{};     // +0x12 fallback
+    UiSlotRef mouseHovered{};  // +0x13 fallback
     DragInfo drag{};
     uint64_t startMs = 0;
 };
@@ -62,6 +64,19 @@ uint64_t g_qpcFreq = 0;
 UiFrameSnapshot g_curFrame{};
 UiFrameSnapshot g_lastCompleteFrame{};
 uint64_t g_lastHotkeyPollMs = 0;
+bool g_hasUiCursor = false;
+float g_uiCursorX = 0.0f;
+float g_uiCursorY = 0.0f;
+
+float* Hook_GetUiCursorPos(float* outPos, void* widget) {
+    float* res = g_origGetUiCursorPos(outPos, widget);
+    if (res) {
+        g_uiCursorX = res[0];
+        g_uiCursorY = res[1];
+        g_hasUiCursor = true;
+    }
+    return res;
+}
 
 uint64_t NowQpcMs() {
     if (g_qpcFreq == 0) {
@@ -102,19 +117,17 @@ DragInfo SafeReadDragInfo(const void* uiState) {
 void ExecuteSlotToggle(const UiFrameSnapshot& snap) {
     const bool usingDrag = (snap.drag.itemId != 0);
 
-    // Prefer geometric cursor hit-test (+0x12 mouseOver), which tracks the actual destination slot
-    // during LMB drag while +0x13 (mouseHovered) stays captured on the drag-source slot.
+    // Priority: pure geometric UI rect hit-test (cursorSlot), which works identically during
+    // LMB drag on empty destination slots even when the drag-source widget holds mouse capture!
     UiSlotRef target{};
-    if (snap.mouseOver.valid) {
-        target = snap.mouseOver;
-    } else if (snap.mouseHovered.valid) {
-        // While dragging, never fall back to the captured drag-source slot if cursor is not over a slot.
-        if (usingDrag &&
-            snap.mouseHovered.chunkId == snap.drag.srcChunkId &&
-            snap.mouseHovered.slotIdx == snap.drag.srcSlotIdx) {
-            return;
+    if (snap.cursorSlot.valid) {
+        target = snap.cursorSlot;
+    } else if (!usingDrag) {
+        if (snap.mouseOver.valid) {
+            target = snap.mouseOver;
+        } else if (snap.mouseHovered.valid) {
+            target = snap.mouseHovered;
         }
-        target = snap.mouseHovered;
     }
 
     if (!target.valid) return;
@@ -195,6 +208,12 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
         const uint8_t slotIdx = params->data->slotIndex;
         const uint32_t itemId = params->data->itemId;
         if (chunkId != 0 && slotIdx < 8) {
+            if (g_hasUiCursor && res->rect[2] > 0.0f && res->rect[3] > 0.0f) {
+                if (g_uiCursorX >= res->rect[0] && g_uiCursorX < (res->rect[0] + res->rect[2]) &&
+                    g_uiCursorY >= res->rect[1] && g_uiCursorY < (res->rect[1] + res->rect[3])) {
+                    g_curFrame.cursorSlot = UiSlotRef{true, chunkId, slotIdx, itemId};
+                }
+            }
             if (res->isMouseOver) {
                 g_curFrame.mouseOver = UiSlotRef{true, chunkId, slotIdx, itemId};
             }
@@ -212,6 +231,7 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
             UiFrameSnapshot snap = (g_lastCompleteFrame.startMs != 0 && (nowMs - g_lastCompleteFrame.startMs) <= 150)
                                        ? g_lastCompleteFrame
                                        : g_curFrame;
+            if (g_curFrame.cursorSlot.valid) snap.cursorSlot = g_curFrame.cursorSlot;
             if (g_curFrame.mouseOver.valid) snap.mouseOver = g_curFrame.mouseOver;
             if (g_curFrame.mouseHovered.valid) snap.mouseHovered = g_curFrame.mouseHovered;
             if (g_curFrame.drag.itemId != 0) snap.drag = g_curFrame.drag;
@@ -1171,6 +1191,7 @@ bool InstallSlotLockHooks(const input::Hotkey& hotkey) {
     ok &= hooks::CreateDetour(g_fn.getComponent,              reinterpret_cast<void*>(&Hook_GetComponent),           reinterpret_cast<void**>(&g_origGetComponent));
     ok &= hooks::CreateDetour(g_fn.doItemSlot,                reinterpret_cast<void*>(&Hook_DoItemSlot),             reinterpret_cast<void**>(&g_origDoItemSlot));
     ok &= hooks::CreateDetour(g_fn.doItemSlotMainContent,     reinterpret_cast<void*>(&Hook_DoItemSlotMainContent),  reinterpret_cast<void**>(&g_origDoItemSlotMainContent));
+    ok &= hooks::CreateDetour(g_fn.getUiCursorPos,            reinterpret_cast<void*>(&Hook_GetUiCursorPos),         reinterpret_cast<void**>(&g_origGetUiCursorPos));
     ok &= hooks::CreateDetour(g_fn.sortInventory,             reinterpret_cast<void*>(&Hook_SortInventory),          reinterpret_cast<void**>(&g_origSortInventory));
     ok &= hooks::CreateDetour(g_fn.depositOrRefill,           reinterpret_cast<void*>(&Hook_DepositOrRefill),        reinterpret_cast<void**>(&g_origDepositOrRefill));
     ok &= hooks::CreateDetour(g_fn.transferAll,               reinterpret_cast<void*>(&Hook_TransferAll),            reinterpret_cast<void**>(&g_origTransferAll));
@@ -1191,7 +1212,7 @@ bool InstallSlotLockHooks(const input::Hotkey& hotkey) {
         return false;
     }
 
-    log::Info("SlotLock: all 8 detours + 3 sort call-site hooks installed cleanly");
+    log::Info("SlotLock: all 9 detours + 3 sort call-site hooks installed cleanly");
     return true;
 }
 

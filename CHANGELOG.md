@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.8] - 2026-12-06
+
+### Fixed
+- **Drag-to-lock now accurately hits the destination slot under the cursor:** Enshrouded's `isMouseOver` (`+0x12`) is suppressed on empty slots (`params+0x70`) and `isMouseHovered` (`+0x13`) stays captured on the drag-source slot while LMB is held. Hooked `getUiCursorPos` (`0x1411E19B0`) and added pure geometric rect hit-testing against `ItemSlotResult::rect` (`{x, y, w, h}`) so drag-to-lock always targets the exact slot physically under your mouse cursor (immune to LMB pointer capture and works on empty slots at any resolution or UI scale).
+
+---
+
 ## [0.1.7] - 2026-12-06
 
 ### Fixed

@@ -1,8 +1,8 @@
 #include <windows.h>
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,1,7,0
-PRODUCTVERSION  0,1,7,0
+FILEVERSION     0,1,8,0
+PRODUCTVERSION  0,1,8,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "EnshroudedQoL"
             VALUE "FileDescription",  "EnshroudedQoL Standalone Modular QoL Suite (powrprof proxy)"
-            VALUE "FileVersion",      "0.1.7.0"
+            VALUE "FileVersion",      "0.1.8.0"
             VALUE "InternalName",     "powrprof.dll"
             VALUE "OriginalFilename", "powrprof.dll"
             VALUE "ProductName",      "EnshroudedQoL"
-            VALUE "ProductVersion",   "0.1.7.0"
+            VALUE "ProductVersion",   "0.1.8.0"
         END
     END
     BLOCK "VarFileInfo"

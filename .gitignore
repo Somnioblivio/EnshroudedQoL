@@ -1,0 +1,19 @@
+# Local game binary & reference repos (never commit)
+enshrouded.exe
+ref/
+tools/out/
+
+# Build outputs
+build/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+
+# Local runtime files
+*.log
+*.ini
+slot_locks.json

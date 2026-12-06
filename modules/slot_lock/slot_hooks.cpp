@@ -1,0 +1,991 @@
+#include "modules/slot_lock/game_inventory.h"
+#include "modules/slot_lock/slot_lock_module.h"
+#include "modules/slot_lock/slot_store.h"
+
+#include "core/ecs.h"
+#include "core/hooks.h"
+#include "core/input.h"
+#include "core/log.h"
+
+#include <windows.h>
+#include <atomic>
+#include <vector>
+
+namespace eqol::slot_lock {
+
+namespace {
+
+GameFunctions g_fn{};
+input::HotkeyTracker g_hotkeyTracker;
+
+// Original trampoline pointers for MinHook detours
+DoItemSlotFn                 g_origDoItemSlot = nullptr;
+DoItemSlotMainContentFn      g_origDoItemSlotMainContent = nullptr;
+SortInventoryFn              g_origSortInventory = nullptr;
+DepositOrRefillFn            g_origDepositOrRefill = nullptr;
+TransferAllFn                g_origTransferAll = nullptr;
+AddItemToInventoryFn         g_origAddItemToInventory = nullptr;
+QuickMoveActionbarStorageFn  g_origQuickMove = nullptr;
+GetComponentFn               g_origGetComponent = nullptr;
+
+// Original targets for call-site redirects inside sortInventory
+TakeItemStackFn              g_origSortTakeItemStack = nullptr;
+MakeSlotKeyFn                g_origSortMakeSlotKey = nullptr;
+
+// Passive ECS world observer cache (lock-free fast path for multiple worlds: client + server)
+std::atomic<uint8_t*> g_observedWorlds[4]{};
+std::atomic<uint32_t> g_observedWorldCursor{0};
+
+// UI hover + hotkey toggle coordination (runs exclusively on UI thread)
+uint64_t g_qpcFreq = 0;
+uint64_t g_lastHotkeyPollQpc = 0;
+uint64_t g_pendingToggleQpc = 0;
+
+uint64_t NowQpcMs() {
+    if (g_qpcFreq == 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        g_qpcFreq = (f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 1000ULL;
+    }
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return (static_cast<uint64_t>(c.QuadPart) * 1000ULL) / g_qpcFreq;
+}
+
+// Thread-local state for sortInventory (runs on simulation thread)
+struct SortContext {
+    bool active = false;
+    uint8_t* world = nullptr;
+    std::vector<uint64_t> unlockedSlots;
+    size_t putCursor = 0;
+};
+thread_local SortContext g_sortCtx;
+
+// ============================================================================
+// Hook 0: Passive ECS World Observer (getComponent)
+// ============================================================================
+void** Hook_GetComponent(void** result, uint8_t* world, uint32_t typeHash, uint32_t entityId) {
+    if (world) {
+        bool seen = false;
+        for (int i = 0; i < 4; ++i) {
+            if (g_observedWorlds[i].load(std::memory_order_relaxed) == world) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            uint32_t slot = g_observedWorldCursor.fetch_add(1, std::memory_order_relaxed) & 3u;
+            g_observedWorlds[slot].store(world, std::memory_order_relaxed);
+            SlotStore::Instance().RegisterWorld(world);
+        }
+    }
+    return g_origGetComponent(result, world, typeHash, entityId);
+}
+
+// ============================================================================
+// Hook 1: doItemSlot (hover detection + hotkey lock toggle)
+// ============================================================================
+ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* arg3, void* uiState) {
+    ItemSlotResult* res = g_origDoItemSlot(out, params, arg3, uiState);
+
+    const uint64_t nowMs = NowQpcMs();
+    if (nowMs - g_lastHotkeyPollQpc >= 2) {
+        g_lastHotkeyPollQpc = nowMs;
+        if (g_hotkeyTracker.PollJustPressed()) {
+            g_pendingToggleQpc = nowMs;
+        }
+    }
+
+    if (g_pendingToggleQpc != 0 && (nowMs - g_pendingToggleQpc) <= 120) {
+        if (res && res->isHovered && params && params->data) {
+            const uint32_t chunkId = params->data->chunkEntityId;
+            const uint8_t slotIdx = params->data->slotIndex;
+            const uint32_t itemId = params->data->itemId;
+            if (chunkId != 0 && slotIdx < 8) {
+                g_pendingToggleQpc = 0;
+                auto tr = SlotStore::Instance().ToggleSlot(chunkId, slotIdx, itemId);
+                if (tr.changed) {
+                    log::Info(
+                        "SlotLock: %s slot %s (chunk=%u idx=%u pinned=%u empty=%u)",
+                        tr.nowLocked ? "LOCKED" : "UNLOCKED",
+                        tr.persistentKey.c_str(),
+                        chunkId,
+                        static_cast<unsigned>(slotIdx),
+                        tr.pinnedItemId,
+                        itemId == 0 ? 1u : 0u
+                    );
+                }
+            }
+        }
+    } else if (g_pendingToggleQpc != 0) {
+        g_pendingToggleQpc = 0;
+    }
+
+    return res;
+}
+
+// ============================================================================
+// Hook 2: doItemSlotMainContent (native faded ghost item icon when empty)
+// ============================================================================
+void Hook_DoItemSlotMainContent(SlotParams* params, void* visualState, void* displayInfo) {
+    const auto& cfg = GetConfig();
+    if (cfg.ghostOpacity > 0.01f && params && params->data) {
+        const ItemSlotData* data = params->data;
+        if (data->chunkEntityId != 0 && data->slotIndex < 8 && data->itemId == 0 && data->amount == 0) {
+            uint32_t pinnedItemId = 0;
+            if (SlotStore::Instance().LookupForUi(data->chunkEntityId, data->slotIndex, pinnedItemId) &&
+                pinnedItemId != 0) {
+                ItemSlotData ghostData = *data;
+                ghostData.itemId = pinnedItemId;
+                ghostData.pide = 0;
+                ghostData.amount = 0;
+                // Clear durability / overlay flags inside rest[] (offsets 0x34 and 0x3B in ItemSlotData)
+                ghostData.rest[0x34 - 0x14] = 0;
+                ghostData.rest[0x3B - 0x14] = 0;
+
+                SlotParams ghostParams = *params;
+                ghostParams.data = &ghostData;
+                ghostParams.showDurability = 0;
+                ghostParams.showCount = 0;
+                ghostParams.showZeroCount = 0;
+                ghostParams.opacity = params->opacity * cfg.ghostOpacity;
+
+                g_origDoItemSlotMainContent(&ghostParams, visualState, displayInfo);
+                return;
+            }
+        }
+    }
+
+    g_origDoItemSlotMainContent(params, visualState, displayInfo);
+}
+
+// ============================================================================
+// Hook 3: sortInventory + internal takeItemStack & makeSlotKey call sites
+// ============================================================================
+void Hook_SortInventory(void* worldCtx, void* actionCtx) {
+    SortContext prev = std::move(g_sortCtx);
+    g_sortCtx = {};
+    g_sortCtx.active = true;
+    g_sortCtx.unlockedSlots.reserve(128);
+
+    g_origSortInventory(worldCtx, actionCtx);
+
+    g_sortCtx = std::move(prev);
+}
+
+TakeStackResult* Hook_SortTakeItemStack(TakeStackResult* out, void* tx, uint64_t slotId, uint32_t mode, uint8_t flag) {
+    if (g_sortCtx.active && out) {
+        if (!g_sortCtx.world) {
+            g_sortCtx.world = ecs::WorldFromTx(tx);
+            if (g_sortCtx.world) SlotStore::Instance().RegisterWorld(g_sortCtx.world);
+        }
+
+        const uint32_t chunkId = SlotIdChunk(slotId);
+        const uint8_t slotIdx = SlotIdIndex(slotId);
+        if (SlotStore::Instance().IsSlotLocked(g_sortCtx.world, chunkId, slotIdx)) {
+            // Skip locked slot completely: do NOT take its item and do NOT include it as a put target.
+            *out = {};
+            out->status = 0;
+            out->amount = 0;
+            out->tookAll = 1;
+            return out;
+        }
+
+        g_sortCtx.unlockedSlots.push_back(slotId);
+    }
+
+    return g_origSortTakeItemStack(out, tx, slotId, mode, flag);
+}
+
+uint64_t Hook_SortMakeSlotKey(uint32_t chunkEntityId, uint8_t slotIndex) {
+    if (g_sortCtx.active && g_sortCtx.putCursor < g_sortCtx.unlockedSlots.size()) {
+        return g_sortCtx.unlockedSlots[g_sortCtx.putCursor++];
+    }
+    return g_origSortMakeSlotKey(chunkEntityId, slotIndex);
+}
+
+// ============================================================================
+// Shared helpers for transfer hooks
+// ============================================================================
+void FilterOutActionbarChunks(ChunkArray64& arr, const void* equip) {
+    if (!equip || !g_fn.isPlayerEquip(equip)) return;
+    const uint32_t bar0 = EquipActionbar0(equip);
+    const uint32_t bar1 = EquipActionbar1(equip);
+    uint64_t writeIdx = 0;
+    for (uint64_t i = 0; i < arr.count; ++i) {
+        if (arr.data[i].chunkEntityId == bar0 || arr.data[i].chunkEntityId == bar1) {
+            continue;
+        }
+        arr.data[writeIdx++] = arr.data[i];
+    }
+    arr.count = writeIdx;
+}
+
+bool IsTargetSlotCompatibleForAuto(
+    uint8_t* world, uint32_t chunkId, uint8_t slotIdx, uint32_t itemId, const void* targetEquipOpt
+) {
+    if (!GetConfig().blockMismatchedAuto) return true;
+    uint32_t pinnedId = 0;
+    if (!SlotStore::Instance().IsSlotLocked(world, chunkId, slotIdx, &pinnedId, nullptr, targetEquipOpt)) {
+        return true;
+    }
+    return pinnedId == itemId;
+}
+
+// ============================================================================
+// Hook 4: depositOrRefillMatching (Deposit Stacks R, Refill F, Quick Stack Stations)
+// ============================================================================
+TransferResult* DepositOrRefillImpl(
+    TransferResult* out, void* tx, uint32_t targetEntityId, uint32_t sourceEntityId, void* depositedSet
+) {
+    uint8_t* world = ecs::WorldFromTx(tx);
+    if (!world) {
+        return g_origDepositOrRefill(out, tx, targetEntityId, sourceEntityId, depositedSet);
+    }
+    SlotStore::Instance().RegisterWorld(world);
+
+    auto* srcInv = static_cast<ecs::InventoryComponent*>(ecs::GetComponent(world, ecs::types::kInventorySetup, sourceEntityId));
+    auto* dstInv = static_cast<ecs::InventoryComponent*>(ecs::GetComponent(world, ecs::types::kInventorySetup, targetEntityId));
+    if (!srcInv || !srcInv->initialized || !dstInv || !dstInv->initialized) {
+        out->status = 0x15;
+        out->unk4 = 0;
+        out->count = 0;
+        return out;
+    }
+
+    ChunkArray64 targetChunks{};
+    ChunkArray64 sourceChunks{};
+    g_fn.collectChunks(&targetChunks, tx, dstInv);
+    g_fn.collectChunks(&sourceChunks, tx, srcInv);
+
+    void* worldCtx = *reinterpret_cast<void**>(tx);
+    const void* sourceEquip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), sourceEntityId);
+    const void* targetEquip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), targetEntityId);
+    const bool isSourcePlayer = g_fn.isPlayerEquip(sourceEquip);
+
+    // Vanilla Deposit Stacks (R) & Quick Stack Stations exclude player actionbar chunks as sources.
+    if (isSourcePlayer) {
+        FilterOutActionbarChunks(sourceChunks, sourceEquip);
+    }
+
+    const auto& cfg = GetConfig();
+    void* itemRegistry = TxItemRegistry(tx);
+    const bool txNoStackMerge = (TxFlags(tx) & 0x80) != 0;
+
+    auto isSourceSlotBlocked = [&](uint32_t chunkId, uint8_t slotIdx) -> bool {
+        uint64_t sid = MakeSlotId(chunkId, slotIdx);
+        if (sourceEquip && g_fn.isSlotProtectedDeposit(sid, sourceEquip)) {
+            return true;
+        }
+        if (isSourcePlayer && cfg.protectPlayerSlots) {
+            if (SlotStore::Instance().IsSlotLocked(world, chunkId, slotIdx, nullptr, nullptr, sourceEquip)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto findMatchingSourceSlot = [&](uint32_t itemId) -> uint64_t {
+        for (uint64_t c = 0; c < sourceChunks.count; ++c) {
+            SlotEntry* slots = sourceChunks.data[c].slots;
+            if (!slots) continue;
+            uint32_t cid = sourceChunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8; ++s) {
+                if (slots[s].itemId == itemId && slots[s].amount > 0) {
+                    if (!isSourceSlotBlocked(cid, s)) {
+                        return MakeSlotId(cid, s);
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+
+    auto findTargetOverflowSlot = [&](uint32_t itemId, const void* itemInfo) -> uint64_t {
+        const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+        const bool canMerge = !ItemInfoIsNonStackableFlag(itemInfo) && !txNoStackMerge;
+
+        // 1. FIRST PRIORITY: Slot reserved specifically for this itemId (partial or empty)
+        for (uint64_t c = 0; c < targetChunks.count; ++c) {
+            SlotEntry* slots = targetChunks.data[c].slots;
+            if (!slots) continue;
+            uint32_t cid = targetChunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8; ++s) {
+                uint32_t pinnedId = 0;
+                if (!SlotStore::Instance().IsSlotLocked(world, cid, s, &pinnedId, nullptr, targetEquip) ||
+                    pinnedId != itemId) {
+                    continue;
+                }
+                if (slots[s].amount == 0 ||
+                    (canMerge && slots[s].itemId == itemId && slots[s].amount < maxStack)) {
+                    return MakeSlotId(cid, s);
+                }
+            }
+        }
+
+        // 2. Existing partial matching stack in an unlocked target slot
+        if (canMerge) {
+            for (uint64_t c = 0; c < targetChunks.count; ++c) {
+                SlotEntry* slots = targetChunks.data[c].slots;
+                if (!slots) continue;
+                uint32_t cid = targetChunks.data[c].chunkEntityId;
+                for (uint8_t s = 0; s < 8; ++s) {
+                    if (slots[s].itemId == itemId && slots[s].amount > 0 && slots[s].amount < maxStack) {
+                        if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) {
+                            return MakeSlotId(cid, s);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Empty UNLOCKED slot in target (never spill into a slot reserved for another item!)
+        for (uint64_t c = 0; c < targetChunks.count; ++c) {
+            SlotEntry* slots = targetChunks.data[c].slots;
+            if (!slots) continue;
+            uint32_t cid = targetChunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8; ++s) {
+                if (slots[s].amount == 0) {
+                    if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) {
+                        return MakeSlotId(cid, s);
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+
+    uint32_t totalMoved = 0;
+
+    // ------------------------------------------------------------------------
+    // PASS 1: Reserved slots in target (fills even when they hit 0 / empty!)
+    //   - Deposit Stacks (R) & Quick Stack Stations -> fills empty/partial reserved chest slots
+    //   - Refill (F) -> refills empty/partial reserved player backpack & hotbar slots
+    // ------------------------------------------------------------------------
+    const bool enableReservedPass = isSourcePlayer ? cfg.depositEmptyReserved : cfg.refillEmptyReserved;
+    if (enableReservedPass) {
+        for (uint64_t c = 0; c < targetChunks.count; ++c) {
+            SlotEntry* slots = targetChunks.data[c].slots;
+            if (!slots) continue;
+            const uint32_t dstChunkId = targetChunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8; ++s) {
+                uint32_t pinnedId = 0;
+                if (!SlotStore::Instance().IsSlotLocked(world, dstChunkId, s, &pinnedId, nullptr, targetEquip) ||
+                    pinnedId == 0) {
+                    continue;
+                }
+
+                // Skip if player manually placed a different item here right now.
+                if (slots[s].amount > 0 && slots[s].itemId != pinnedId) {
+                    continue;
+                }
+
+                const void* itemInfo = g_fn.getItemInfo(pinnedId, itemRegistry);
+                if (!itemInfo) continue;
+                const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+                if (slots[s].amount >= maxStack) continue;
+
+                const uint64_t dstSlotId = MakeSlotId(dstChunkId, s);
+                bool recordedDeposited = false;
+                for (int guard = 0; guard < 128 && slots[s].amount < maxStack; ++guard) {
+                    const uint64_t srcSlotId = findMatchingSourceSlot(pinnedId);
+                    if (SlotIdIsNull(srcSlotId)) break;
+
+                    if (depositedSet && !recordedDeposited) {
+                        g_fn.txAddDeposited(depositedSet, itemInfo);
+                        recordedDeposited = true;
+                    }
+
+                    TransferResult step{};
+                    g_fn.transferSlotToSlot(&step, tx, dstSlotId, srcSlotId, 0);
+                    if (step.status != 0) {
+                        out->status = step.status;
+                        out->unk4 = 0;
+                        out->count = 0;
+                        return out;
+                    }
+                    totalMoved += step.count;
+                    if (step.count == 0) break;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // PASS 2: Standard matching stacks in target (with reservation-safe overflow)
+    // ------------------------------------------------------------------------
+    for (uint64_t c = 0; c < targetChunks.count; ++c) {
+        SlotEntry* slots = targetChunks.data[c].slots;
+        if (!slots) continue;
+        const uint32_t dstChunkId = targetChunks.data[c].chunkEntityId;
+
+        for (uint8_t s = 0; s < 8; ++s) {
+            const uint32_t itemId = slots[s].itemId;
+            if (itemId == 0 || slots[s].amount == 0) continue;
+
+            // If this slot is reserved for a DIFFERENT item (manual override), don't treat it as a match anchor.
+            if (!IsTargetSlotCompatibleForAuto(world, dstChunkId, s, itemId, targetEquip)) {
+                continue;
+            }
+
+            const void* itemInfo = g_fn.getItemInfo(itemId, itemRegistry);
+            if (!itemInfo) continue;
+            const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+
+            // Non-stackable items never auto-merge in vanilla matching stacks.
+            if (ItemInfoIsNonStackableFlag(itemInfo) || txNoStackMerge) continue;
+
+            // Refill (F) only refills stacks that are below maxStack.
+            if (!isSourcePlayer && slots[s].amount >= maxStack) continue;
+
+            uint64_t curDstSlotId = MakeSlotId(dstChunkId, s);
+            bool recordedDeposited = false;
+
+            for (int guard = 0; guard < 256; ++guard) {
+                // Ensure current target slot still has room; if full and depositing, pick safe overflow slot.
+                if (SlotIdChunk(curDstSlotId) == dstChunkId && SlotIdIndex(curDstSlotId) == s) {
+                    if (slots[s].amount >= maxStack) {
+                        if (!isSourcePlayer) break;
+                        curDstSlotId = findTargetOverflowSlot(itemId, itemInfo);
+                        if (SlotIdIsNull(curDstSlotId)) break;
+                    }
+                }
+
+                const uint64_t srcSlotId = findMatchingSourceSlot(itemId);
+                if (SlotIdIsNull(srcSlotId)) break;
+
+                if (depositedSet && !recordedDeposited) {
+                    g_fn.txAddDeposited(depositedSet, itemInfo);
+                    recordedDeposited = true;
+                }
+
+                TransferResult step{};
+                g_fn.transferSlotToSlot(&step, tx, curDstSlotId, srcSlotId, 0);
+                if (step.status != 0) {
+                    out->status = step.status;
+                    out->unk4 = 0;
+                    out->count = 0;
+                    return out;
+                }
+                totalMoved += step.count;
+                if (step.count == 0) {
+                    // Target slot probably filled up; if depositing, try next overflow slot.
+                    if (!isSourcePlayer) break;
+                    uint64_t nextDst = findTargetOverflowSlot(itemId, itemInfo);
+                    if (SlotIdIsNull(nextDst) || nextDst == curDstSlotId) break;
+                    curDstSlotId = nextDst;
+                } else if (!isSourcePlayer && slots[s].amount >= maxStack) {
+                    break;
+                }
+            }
+        }
+    }
+
+    out->status = 0;
+    out->unk4 = 0;
+    out->count = totalMoved;
+    return out;
+}
+
+TransferResult* Hook_DepositOrRefill(
+    TransferResult* out, void* tx, uint32_t targetEntityId, uint32_t sourceEntityId, void* depositedSet
+) {
+    __try {
+        return DepositOrRefillImpl(out, tx, targetEntityId, sourceEntityId, depositedSet);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("SlotLock: exception in Hook_DepositOrRefill, falling back to vanilla");
+        return g_origDepositOrRefill(out, tx, targetEntityId, sourceEntityId, depositedSet);
+    }
+}
+
+// ============================================================================
+// Hook 5: addItemToInventory (Quick Move, Deposit All, Take All, Loot, Pickup, Craft)
+// ============================================================================
+TransferResult* AddItemToInventoryImpl(
+    TransferResult* out, void* tx, uint32_t targetEntityId, uint32_t itemId, uint32_t pide, uint32_t amount, uint8_t allowActionbar
+) {
+    if (itemId == 0 || amount == 0) {
+        out->status = 0;
+        out->unk4 = 0;
+        out->count = 0;
+        return out;
+    }
+
+    uint8_t* world = ecs::WorldFromTx(tx);
+    if (!world) {
+        return g_origAddItemToInventory(out, tx, targetEntityId, itemId, pide, amount, allowActionbar);
+    }
+    SlotStore::Instance().RegisterWorld(world);
+
+    void* itemRegistry = TxItemRegistry(tx);
+    const void* itemInfo = g_fn.getItemInfo(itemId, itemRegistry);
+    auto* targetInv = static_cast<ecs::InventoryComponent*>(ecs::GetComponent(world, ecs::types::kInventorySetup, targetEntityId));
+    if (!itemInfo || !targetInv || !targetInv->initialized) {
+        out->status = 0x15;
+        out->unk4 = 0;
+        out->count = 0;
+        return out;
+    }
+
+    void* worldCtx = *reinterpret_cast<void**>(tx);
+    const void* targetEquip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), targetEntityId);
+
+    ChunkArray64 chunks{};
+    g_fn.collectSortedChunks(&chunks, tx, targetInv, itemInfo, targetEquip);
+
+    if (!allowActionbar && g_fn.isPlayerEquip(targetEquip)) {
+        FilterOutActionbarChunks(chunks, targetEquip);
+    }
+
+    uint32_t remaining = amount;
+    const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+    const bool canMerge = !ItemInfoIsNonStackableFlag(itemInfo) && !(TxFlags(tx) & 0x80);
+
+    auto tryPutIntoSlot = [&](uint64_t slotId) -> bool {
+        PutSlotResult pr{};
+        g_fn.putItemInSlot(&pr, tx, slotId, itemInfo, pide, remaining);
+        if (pr.status != 0) {
+            out->status = pr.status;
+            out->unk4 = 0;
+            out->count = 0;
+            return false; // fatal error
+        }
+        remaining = pr.remaining;
+        return true;
+    };
+
+    // 1. FIRST PRIORITY: Any slot reserved specifically for THIS itemId (partial or empty!)
+    for (uint64_t c = 0; c < chunks.count && remaining > 0; ++c) {
+        SlotEntry* slots = chunks.data[c].slots;
+        if (!slots) continue;
+        const uint32_t cid = chunks.data[c].chunkEntityId;
+        for (uint8_t s = 0; s < 8 && remaining > 0; ++s) {
+            uint32_t pinnedId = 0;
+            if (!SlotStore::Instance().IsSlotLocked(world, cid, s, &pinnedId, nullptr, targetEquip) ||
+                pinnedId != itemId) {
+                continue;
+            }
+            const bool isEmpty = g_fn.isSlotEmpty(&slots[s], itemRegistry);
+            const bool isPartialMatch = canMerge && slots[s].itemId == itemId && slots[s].amount < maxStack;
+            if (isEmpty || isPartialMatch) {
+                if (!tryPutIntoSlot(MakeSlotId(cid, s))) return out;
+            }
+        }
+    }
+
+    // 2. Vanilla special slot (e.g. ammo/consumable/equipment slot when allowActionbar == 1)
+    if (remaining > 0 && allowActionbar) {
+        struct Span { ChunkRef* data; uint64_t count; } span{chunks.data, chunks.count};
+        const uint8_t catFlags = (ItemInfoCategory(itemInfo) == 7) ? 0x08 : 0x0B;
+        uint64_t specialSlot = g_fn.findSpecialSlot(tx, &span, targetEntityId, itemInfo, catFlags);
+        if (!SlotIdIsNull(specialSlot) &&
+            IsTargetSlotCompatibleForAuto(world, SlotIdChunk(specialSlot), SlotIdIndex(specialSlot), itemId, targetEquip)) {
+            if (!tryPutIntoSlot(specialSlot)) return out;
+        }
+    }
+
+    // 3. Existing partial matching stacks (skip slots reserved for a DIFFERENT item!)
+    if (remaining > 0 && canMerge) {
+        for (uint64_t c = 0; c < chunks.count && remaining > 0; ++c) {
+            SlotEntry* slots = chunks.data[c].slots;
+            if (!slots) continue;
+            const uint32_t cid = chunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8 && remaining > 0; ++s) {
+                if (slots[s].itemId == itemId && slots[s].amount > 0 && slots[s].amount < maxStack) {
+                    if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) continue;
+                    if (!tryPutIntoSlot(MakeSlotId(cid, s))) return out;
+                }
+            }
+        }
+    }
+
+    // 4. Secondary vanilla special slot check (matches 0x14041CAB3..0x14041CB5B)
+    if (remaining > 0 && allowActionbar && !(TxFlags(tx) & 0x20)) {
+        struct Span { ChunkRef* data; uint64_t count; } span{chunks.data, chunks.count};
+        const uint8_t catFlags = (ItemInfoCategory(itemInfo) == 7) ? 0x00 : 0x03;
+        uint64_t specialSlot = g_fn.findSpecialSlot(tx, &span, targetEntityId, itemInfo, catFlags);
+        if (!SlotIdIsNull(specialSlot) &&
+            IsTargetSlotCompatibleForAuto(world, SlotIdChunk(specialSlot), SlotIdIndex(specialSlot), itemId, targetEquip)) {
+            if (!tryPutIntoSlot(specialSlot)) return out;
+        }
+    }
+
+    // 5. Empty UNLOCKED slots ONLY (never place mismatched item into a reserved slot!)
+    if (remaining > 0) {
+        for (uint64_t c = 0; c < chunks.count && remaining > 0; ++c) {
+            SlotEntry* slots = chunks.data[c].slots;
+            if (!slots) continue;
+            const uint32_t cid = chunks.data[c].chunkEntityId;
+            for (uint8_t s = 0; s < 8 && remaining > 0; ++s) {
+                if (!g_fn.isSlotEmpty(&slots[s], itemRegistry)) continue;
+                if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) continue;
+                if (!tryPutIntoSlot(MakeSlotId(cid, s))) return out;
+            }
+        }
+    }
+
+    if (remaining > 0) {
+        uint8_t catBit = g_fn.resolveItemCategory(ItemInfoCategory(itemInfo));
+        TxSetOverflowCategoryBit(tx, catBit);
+    }
+
+    out->status = 0;
+    out->unk4 = 0;
+    out->count = remaining;
+    return out;
+}
+
+TransferResult* Hook_AddItemToInventory(
+    TransferResult* out, void* tx, uint32_t targetEntityId, uint32_t itemId, uint32_t pide, uint32_t amount, uint8_t allowActionbar
+) {
+    __try {
+        return AddItemToInventoryImpl(out, tx, targetEntityId, itemId, pide, amount, allowActionbar);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("SlotLock: exception in Hook_AddItemToInventory, falling back to vanilla");
+        return g_origAddItemToInventory(out, tx, targetEntityId, itemId, pide, amount, allowActionbar);
+    }
+}
+
+// ============================================================================
+// Hook 6: transferAll (Deposit All / Take All) — returns 8-byte StatusResult!
+// ============================================================================
+StatusResult* TransferAllImpl(
+    StatusResult* out, void* tx, uint32_t sourceEntityId, uint32_t targetEntityId, uint32_t mode, uint8_t includeActionbar
+) {
+    uint8_t* world = ecs::WorldFromTx(tx);
+    if (!world) {
+        return g_origTransferAll(out, tx, sourceEntityId, targetEntityId, mode, includeActionbar);
+    }
+    SlotStore::Instance().RegisterWorld(world);
+
+    auto* srcInv = static_cast<ecs::InventoryComponent*>(ecs::GetComponent(world, ecs::types::kInventorySetup, sourceEntityId));
+    auto* dstInv = static_cast<ecs::InventoryComponent*>(ecs::GetComponent(world, ecs::types::kInventorySetup, targetEntityId));
+    if (!srcInv || !srcInv->initialized || !dstInv || !dstInv->initialized) {
+        out->status = 0x15;
+        out->unk4 = 0;
+        return out;
+    }
+
+    ChunkArray64 sourceChunks{};
+    ChunkArray64 targetChunks{};
+    g_fn.collectChunks(&sourceChunks, tx, srcInv);
+    g_fn.collectChunks(&targetChunks, tx, dstInv);
+
+    void* worldCtx = *reinterpret_cast<void**>(tx);
+    const void* sourceEquip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), sourceEntityId);
+    const void* targetEquip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), targetEntityId);
+    const bool isSourcePlayer = g_fn.isPlayerEquip(sourceEquip);
+    const uint32_t bar0 = isSourcePlayer ? EquipActionbar0(sourceEquip) : 0;
+    const uint32_t bar1 = isSourcePlayer ? EquipActionbar1(sourceEquip) : 0;
+
+    void* itemRegistry = TxItemRegistry(tx);
+    const auto& cfg = GetConfig();
+    const bool txNoStackMerge = (TxFlags(tx) & 0x80) != 0;
+
+    bool movedAnything = false;
+    uint8_t curIncludeActionbar = includeActionbar;
+
+    // Vanilla runs once with includeActionbar; if nothing moved & includeActionbar was 0, retries with 1.
+    for (int outer = 0; outer < 2; ++outer) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint64_t c = 0; c < sourceChunks.count; ++c) {
+                SlotEntry* srcSlots = sourceChunks.data[c].slots;
+                if (!srcSlots) continue;
+                const uint32_t srcChunkId = sourceChunks.data[c].chunkEntityId;
+
+                if (isSourcePlayer && !curIncludeActionbar && (srcChunkId == bar0 || srcChunkId == bar1)) {
+                    continue;
+                }
+
+                for (uint8_t s = 0; s < 8; ++s) {
+                    if (g_fn.isSlotEmpty(&srcSlots[s], itemRegistry)) continue;
+
+                    const uint64_t srcSlotId = MakeSlotId(srcChunkId, s);
+                    if (sourceEquip && g_fn.isSlotProtectedTransferAll(srcSlotId, sourceEquip)) {
+                        continue;
+                    }
+
+                    // Protect locked backpack/hotbar slots from Deposit All!
+                    if (isSourcePlayer && cfg.protectPlayerSlots &&
+                        SlotStore::Instance().IsSlotLocked(world, srcChunkId, s, nullptr, nullptr, sourceEquip)) {
+                        continue;
+                    }
+
+                    if (pass == 0) {
+                        // Pass 0: prioritize filling ALL matching reserved slots (empty or partial),
+                        // then top off unlocked partial matching stacks.
+                        const uint32_t itemId = srcSlots[s].itemId;
+                        const void* itemInfo = g_fn.getItemInfo(itemId, itemRegistry);
+                        if (!itemInfo) continue;
+                        const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+
+                        for (int guard = 0; guard < 64 && srcSlots[s].amount > 0; ++guard) {
+                            uint64_t dstSlotId = 0;
+                            // 1. Reserved slots matching itemId (empty or partial) FIRST
+                            for (uint64_t tc = 0; tc < targetChunks.count && SlotIdIsNull(dstSlotId); ++tc) {
+                                SlotEntry* dstSlots = targetChunks.data[tc].slots;
+                                if (!dstSlots) continue;
+                                uint32_t tcid = targetChunks.data[tc].chunkEntityId;
+                                for (uint8_t ts = 0; ts < 8; ++ts) {
+                                    uint32_t pinnedId = 0;
+                                    if (!SlotStore::Instance().IsSlotLocked(world, tcid, ts, &pinnedId, nullptr, targetEquip) ||
+                                        pinnedId != itemId) {
+                                        continue;
+                                    }
+                                    if (dstSlots[ts].amount == 0 ||
+                                        (!txNoStackMerge && dstSlots[ts].itemId == itemId && dstSlots[ts].amount < maxStack)) {
+                                        dstSlotId = MakeSlotId(tcid, ts);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // 2. Existing unlocked partial matching stacks in target
+                            if (SlotIdIsNull(dstSlotId) && !txNoStackMerge) {
+                                for (uint64_t tc = 0; tc < targetChunks.count && SlotIdIsNull(dstSlotId); ++tc) {
+                                    SlotEntry* dstSlots = targetChunks.data[tc].slots;
+                                    if (!dstSlots) continue;
+                                    uint32_t tcid = targetChunks.data[tc].chunkEntityId;
+                                    for (uint8_t ts = 0; ts < 8; ++ts) {
+                                        if (dstSlots[ts].itemId == itemId && dstSlots[ts].amount > 0 && dstSlots[ts].amount < maxStack) {
+                                            if (IsTargetSlotCompatibleForAuto(world, tcid, ts, itemId, targetEquip)) {
+                                                dstSlotId = MakeSlotId(tcid, ts);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (SlotIdIsNull(dstSlotId)) break;
+
+                            TransferResult step{};
+                            g_fn.transferSlotToSlot(&step, tx, dstSlotId, srcSlotId, 0);
+                            if (step.status != 0 || step.count == 0) break;
+                            movedAnything = true;
+                        }
+                    } else {
+                        // Pass 1: move remaining stack via takeItemAmount + transferStackToInventory
+                        // (which invokes our hooked addItemToInventory!).
+                        GetSlotPtrResult slotPtrRes{};
+                        g_fn.getSlotPtr(&slotPtrRes, tx, srcSlotId);
+                        if (slotPtrRes.status != 0 || !slotPtrRes.entry) continue;
+                        if (g_fn.isSlotEmpty(slotPtrRes.entry, itemRegistry)) continue;
+
+                        struct AmountRange { uint32_t minAmt; uint32_t maxAmt; uint32_t takeAmt; uint32_t pad; } rng{};
+                        g_fn.getSlotTransferAmount(&rng, slotPtrRes.entry);
+                        if (rng.takeAmt == 0) continue;
+
+                        TakeStackResult taken{};
+                        g_fn.takeItemAmount(&taken, tx, srcSlotId, rng.takeAmt, 1);
+                        if (taken.status != 0) {
+                            out->status = taken.status;
+                            out->unk4 = 0;
+                            return out;
+                        }
+
+                        TransferResult putRes{};
+                        g_fn.transferStackToInventory(&putRes, tx, srcSlotId, targetEntityId, &taken.itemId, mode, curIncludeActionbar);
+                        if (putRes.status != 0) {
+                            out->status = putRes.status;
+                            out->unk4 = 0;
+                            return out;
+                        }
+                        if (srcSlots[s].amount == 0) {
+                            movedAnything = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (movedAnything || curIncludeActionbar != 0) break;
+        curIncludeActionbar = 1;
+    }
+
+    out->status = 0;
+    out->unk4 = 0;
+    return out;
+}
+
+StatusResult* Hook_TransferAll(
+    StatusResult* out, void* tx, uint32_t sourceEntityId, uint32_t targetEntityId, uint32_t mode, uint8_t includeActionbar
+) {
+    __try {
+        return TransferAllImpl(out, tx, sourceEntityId, targetEntityId, mode, includeActionbar);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("SlotLock: exception in Hook_TransferAll, falling back to vanilla");
+        return g_origTransferAll(out, tx, sourceEntityId, targetEntityId, mode, includeActionbar);
+    }
+}
+
+// ============================================================================
+// Hook 7: quickMoveActionbarStorage (Shift+Click actionbar <-> storage) — 8-byte StatusResult!
+// ============================================================================
+StatusResult* QuickMoveImpl(
+    StatusResult* out, void* tx, uint32_t targetEntityId, uint64_t sourceSlotId, uint8_t toActionbar
+) {
+    uint8_t* world = ecs::WorldFromTx(tx);
+    if (!world) {
+        return g_origQuickMove(out, tx, targetEntityId, sourceSlotId, toActionbar);
+    }
+    SlotStore::Instance().RegisterWorld(world);
+
+    GetSlotPtrResult srcRes{};
+    g_fn.getSlotPtrConst(&srcRes, tx, sourceSlotId);
+    if (srcRes.status != 0 || !srcRes.entry) {
+        out->status = 0x1F;
+        out->unk4 = 0;
+        return out;
+    }
+
+    SlotEntry* srcEntry = srcRes.entry;
+    void* itemRegistry = TxItemRegistry(tx);
+    const void* itemInfo = g_fn.getItemInfo(srcEntry->itemId, itemRegistry);
+    if (!itemInfo) {
+        out->status = 0x1F;
+        out->unk4 = 0;
+        return out;
+    }
+
+    auto* dstInv = static_cast<ecs::InventoryComponent*>(ecs::GetComponent(world, ecs::types::kInventorySetup, targetEntityId));
+    if (!dstInv || !dstInv->initialized) {
+        out->status = 0x15;
+        out->unk4 = 0;
+        return out;
+    }
+
+    ChunkArray64 targetChunks{};
+    g_fn.collectChunks(&targetChunks, tx, dstInv);
+
+    void* worldCtx = *reinterpret_cast<void**>(tx);
+    const void* targetEquip = g_fn.getPlayerEquip(worldCtx, TxEquipStorage(tx), targetEntityId);
+    if (g_fn.isPlayerEquip(targetEquip)) {
+        const uint32_t bar0 = EquipActionbar0(targetEquip);
+        const uint32_t bar1 = EquipActionbar1(targetEquip);
+        uint64_t writeIdx = 0;
+        for (uint64_t i = 0; i < targetChunks.count; ++i) {
+            bool isBar = (targetChunks.data[i].chunkEntityId == bar0 || targetChunks.data[i].chunkEntityId == bar1);
+            if (isBar == (toActionbar != 0)) {
+                targetChunks.data[writeIdx++] = targetChunks.data[i];
+            }
+        }
+        targetChunks.count = writeIdx;
+    }
+
+    const uint32_t itemId = srcEntry->itemId;
+    const uint16_t maxStack = ItemInfoMaxStack(itemInfo);
+
+    // 1. FIRST PRIORITY: Matching reserved target slots (even if empty!).
+    for (uint64_t c = 0; c < targetChunks.count && srcEntry->amount > 0; ++c) {
+        SlotEntry* slots = targetChunks.data[c].slots;
+        if (!slots) continue;
+        const uint32_t cid = targetChunks.data[c].chunkEntityId;
+        for (uint8_t s = 0; s < 8 && srcEntry->amount > 0; ++s) {
+            uint32_t pinnedId = 0;
+            if (!SlotStore::Instance().IsSlotLocked(world, cid, s, &pinnedId, nullptr, targetEquip) ||
+                pinnedId != itemId) {
+                continue;
+            }
+            if (slots[s].amount == 0 || (slots[s].itemId == itemId && slots[s].amount < maxStack)) {
+                TransferResult step{};
+                g_fn.transferSlotToSlot(&step, tx, MakeSlotId(cid, s), sourceSlotId, 0);
+                if (step.status != 0) {
+                    out->status = step.status;
+                    out->unk4 = 0;
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 2. Stack into compatible partial matching stacks, while remembering the first compatible empty slot.
+    uint64_t firstEmptySlot = 0;
+    for (uint64_t c = 0; c < targetChunks.count && srcEntry->amount > 0; ++c) {
+        SlotEntry* slots = targetChunks.data[c].slots;
+        if (!slots) continue;
+        const uint32_t cid = targetChunks.data[c].chunkEntityId;
+        for (uint8_t s = 0; s < 8 && srcEntry->amount > 0; ++s) {
+            if (SlotIdIsNull(firstEmptySlot) && slots[s].amount == 0) {
+                if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) {
+                    firstEmptySlot = MakeSlotId(cid, s);
+                }
+            }
+            if (slots[s].itemId == itemId && slots[s].amount > 0 && slots[s].amount < maxStack) {
+                if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) continue;
+                TransferResult step{};
+                g_fn.transferSlotToSlot(&step, tx, MakeSlotId(cid, s), sourceSlotId, 0);
+                if (step.status != 0) {
+                    out->status = step.status;
+                    out->unk4 = 0;
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 3. Remainder -> move into firstEmptySlot (guaranteed unlocked / compatible!).
+    if (srcEntry->amount > 0 && !SlotIdIsNull(firstEmptySlot)) {
+        TransferResult step{};
+        g_fn.transferSlotToSlot(&step, tx, firstEmptySlot, sourceSlotId, 0);
+        if (step.status != 0) {
+            out->status = step.status;
+            out->unk4 = 0;
+            return out;
+        }
+    }
+
+    out->status = 0;
+    out->unk4 = 0;
+    return out;
+}
+
+StatusResult* Hook_QuickMove(
+    StatusResult* out, void* tx, uint32_t targetEntityId, uint64_t sourceSlotId, uint8_t toActionbar
+) {
+    __try {
+        return QuickMoveImpl(out, tx, targetEntityId, sourceSlotId, toActionbar);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        log::Error("SlotLock: exception in Hook_QuickMove, falling back to vanilla");
+        return g_origQuickMove(out, tx, targetEntityId, sourceSlotId, toActionbar);
+    }
+}
+
+} // namespace
+
+bool InstallSlotLockHooks(const input::Hotkey& hotkey) {
+    g_hotkeyTracker.SetHotkey(hotkey);
+
+    if (!ResolveGameFunctions(g_fn)) {
+        log::Error("SlotLock: pattern resolution failed; leaving game untouched");
+        return false;
+    }
+
+    bool ok = true;
+    ok &= hooks::CreateDetour(g_fn.getComponent,              reinterpret_cast<void*>(&Hook_GetComponent),           reinterpret_cast<void**>(&g_origGetComponent));
+    ok &= hooks::CreateDetour(g_fn.doItemSlot,                reinterpret_cast<void*>(&Hook_DoItemSlot),             reinterpret_cast<void**>(&g_origDoItemSlot));
+    ok &= hooks::CreateDetour(g_fn.doItemSlotMainContent,     reinterpret_cast<void*>(&Hook_DoItemSlotMainContent),  reinterpret_cast<void**>(&g_origDoItemSlotMainContent));
+    ok &= hooks::CreateDetour(g_fn.sortInventory,             reinterpret_cast<void*>(&Hook_SortInventory),          reinterpret_cast<void**>(&g_origSortInventory));
+    ok &= hooks::CreateDetour(g_fn.depositOrRefill,           reinterpret_cast<void*>(&Hook_DepositOrRefill),        reinterpret_cast<void**>(&g_origDepositOrRefill));
+    ok &= hooks::CreateDetour(g_fn.transferAll,               reinterpret_cast<void*>(&Hook_TransferAll),            reinterpret_cast<void**>(&g_origTransferAll));
+    ok &= hooks::CreateDetour(g_fn.addItemToInventory,        reinterpret_cast<void*>(&Hook_AddItemToInventory),     reinterpret_cast<void**>(&g_origAddItemToInventory));
+    ok &= hooks::CreateDetour(g_fn.quickMoveActionbarStorage, reinterpret_cast<void*>(&Hook_QuickMove),              reinterpret_cast<void**>(&g_origQuickMove));
+
+    if (!ok) {
+        log::Error("SlotLock: one or more MinHook detours failed");
+        return false;
+    }
+
+    ok &= hooks::RedirectCallSite(g_fn.sortTakeCallSite,       reinterpret_cast<void*>(&Hook_SortTakeItemStack), reinterpret_cast<void**>(&g_origSortTakeItemStack));
+    ok &= hooks::RedirectCallSite(g_fn.sortPutSlotKeyCallSite, reinterpret_cast<void*>(&Hook_SortMakeSlotKey),   reinterpret_cast<void**>(&g_origSortMakeSlotKey));
+
+    if (!ok) {
+        log::Error("SlotLock: sortInventory call-site redirection failed");
+        return false;
+    }
+
+    log::Info("SlotLock: all 8 detours + 2 sort call-site hooks installed cleanly");
+    return true;
+}
+
+} // namespace eqol::slot_lock

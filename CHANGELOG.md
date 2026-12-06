@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to **EnshroudedQoL** are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+---
+
+## [Unreleased]
+- See [ROADMAP.md](ROADMAP.md) for planned features (modifier-key row/column/inventory batch locking, multi-world scoping, dedicated server support, additional QoL modules).
+
+---
+
+## [0.1.1] - 2026-12-06
+
+### Fixed
+- **Crash on Transfer All (`Deposit All` / `Take All`) & Quick Move:** Split 8-byte `StatusResult` (used by `transferAll` and `quickMoveActionbarStorage`) from 12-byte `TransferResult` (used by `depositOrRefill` and `addItemToInventory`). Writing `out->count` past the 8-byte return struct previously corrupted the caller's saved `R13` register (`ACCESS_VIOLATION` at `enshrouded.exe+0xEBB4B0`).
+- **Chest column-mirroring lock bug & player backpack `runtime:` fallback:** Switched container lookups from `keen::ecs::Inventory` (`0xB19528A9`, 8-slot storage chunk) to `keen::ecs::InventorySetup` (`0xC24DF82A`, container link list with `initialized` flag at `+0x53`), and fixed `getComponent` output buffer size from 8 bytes to 16 bytes (`void* out[2]`). Chest rows now resolve individually (`c0`, `c1`, `c2`, ...) and player slots resolve to persistent `player:barN:...` / `player:bagN:...` keys.
+- **Shift+Click backpack -> chest not moving items:** Resolved by the `kInventorySetup` fix in `AddItemToInventoryImpl` (previously returned status `0x15`).
+- **Middle-click clearing empty locked slots:** Upgraded hotkey polling from 15.6 ms `GetTickCount64` to high-resolution `QueryPerformanceCounter` (2 ms poll, 120 ms window) + `GetAsyncKeyState` tap-bit (`0x0001`) detection and multi-key alias cleanup in `SlotStore::ToggleSlot`.
+
+### Changed
+- **Inv actions prioritize locked slots first:** `Deposit Stacks (R)`, `Refill (F)`, `Quick Stack Stations`, `Deposit All` / `Take All`, `Shift+Click`, and Loot/Pickup/Craft now fill matching locked/reserved slots (empty or partial) before topping off unlocked partial stacks or placing into unlocked empty slots.
+- Added [ROADMAP.md](ROADMAP.md) to track future feature ideas (including modifier-key row/column/whole-inventory locking).
+
+---
+
+## [0.1.0] - 2026-12-06
+
+### Added
+- **Standalone proxy architecture (`powrprof.dll`):** Loader-free Windows x64 proxy forwarding all 137 exports of `System32\powrprof.dll` via lazy-loading x64 MASM tail-jump stubs (`core/proxy/`), statically linked MSVC runtime (`/MT`), background-thread initialization (Loader-Lock-safe), clash-free with Cross-Base Storage (`dinput8.dll`) and EML (`dbghelp.dll`).
+- **Reusable `core/` library:** AOB pattern scanner (`scanner`), MinHook detours & call-site redirection (`hooks`), ECS helpers (`ecs`), INI config (`config`), hotkey tracker (`input`), logger (`log`), and modular registry (`module_registry`).
+- **Vortex-safe & save-safe storage:** Auto-generates `EnshroudedQoL.ini`, `slot_locks.json`, and `EnshroudedQoL.log` under `%LOCALAPPDATA%\EnshroudedQoL\` (with optional portable `<dll_dir>\EnshroudedQoL\` override); never modifies game saves.
+- **First feature module (`slot_lock`):**
+  - Hover any slot + hotkey (`MBUTTON` default, INI-configurable) to pin an item type to that slot across chests, magic chests, backpack, hotbar, and production stations.
+  - Native faded ghost item icon (`ghost_opacity=0.35`, no lock icon clutter) rendered via `doItemSlotMainContent` when a locked slot hits 0.
+  - Sort ignores locked slots (neither moved nor overwritten).
+  - Deposit Stacks (`R`), Quick Stack Stations, and Refill (`F`) fill matching empty reserved slots and protect locked player backpack/hotbar slots.
+  - Automated inv actions block mismatched items from entering locked slots while allowing manual drag-and-drop without erasing the reservation.
+- **Offline verification tooling (`tools/verify_patterns.py`):** Verifies all 23 top-level AOB patterns and 8 call-site patterns uniquely against `enshrouded.exe`.

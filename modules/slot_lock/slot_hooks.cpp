@@ -37,10 +37,25 @@ TxFinishFn                   g_origSortRollback = nullptr;
 std::atomic<uint8_t*> g_observedWorlds[4]{};
 std::atomic<uint32_t> g_observedWorldCursor{0};
 
-// UI hover + hotkey toggle coordination (runs exclusively on UI thread)
+// UI hover + selection + drag + hotkey toggle coordination (runs exclusively on UI thread)
+struct UiSlotRef {
+    bool valid = false;
+    uint32_t chunkId = 0;
+    uint8_t slotIdx = 0;
+    uint32_t itemId = 0;
+};
+
+struct UiFrameSnapshot {
+    UiSlotRef hovered{};
+    UiSlotRef selected{};
+    uint32_t draggedItemId = 0;
+    uint64_t startMs = 0;
+};
+
 uint64_t g_qpcFreq = 0;
-uint64_t g_lastHotkeyPollQpc = 0;
-uint64_t g_pendingToggleQpc = 0;
+UiFrameSnapshot g_curFrame{};
+UiFrameSnapshot g_lastCompleteFrame{};
+uint64_t g_lastHotkeyPollMs = 0;
 
 uint64_t NowQpcMs() {
     if (g_qpcFreq == 0) {
@@ -51,6 +66,87 @@ uint64_t NowQpcMs() {
     LARGE_INTEGER c{};
     QueryPerformanceCounter(&c);
     return (static_cast<uint64_t>(c.QuadPart) * 1000ULL) / g_qpcFreq;
+}
+
+// Reads active LMB/split drag state from doItemSlot's uiState (verified in doItemSlot 0x140C10438 & 0x140D62FB0).
+uint32_t SafeReadDraggedItemId(const void* uiState) {
+    if (!uiState) return 0;
+    __try {
+        const auto* b = static_cast<const uint8_t*>(uiState);
+        uint32_t srcChunk = 0;
+        uint8_t  srcIdx = 0;
+        uint32_t itemId = 0;
+        uint32_t amount = 0;
+        std::memcpy(&srcChunk, b + 0x13C, sizeof(srcChunk));
+        std::memcpy(&srcIdx,   b + 0x140, sizeof(srcIdx));
+        std::memcpy(&itemId,   b + 0x144, sizeof(itemId));
+        std::memcpy(&amount,   b + 0x184, sizeof(amount));
+        if ((srcChunk != 0 || srcIdx != 0) && itemId != 0 && amount > 0) {
+            return itemId;
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+void ExecuteSlotToggle(const UiFrameSnapshot& snap) {
+    UiSlotRef target{};
+    uint32_t effectiveItemId = 0;
+    const char* reason = "hover";
+
+    auto isSlotLockedUi = [](const UiSlotRef& s) -> bool {
+        if (!s.valid) return false;
+        uint32_t pinned = 0;
+        return SlotStore::Instance().LookupForUi(s.chunkId, s.slotIdx, pinned) && pinned != 0;
+    };
+
+    // Priority 1: Dragging an item (LMB click/drag) + hovering a slot -> lock/toggle hovered slot to dragged item!
+    if (snap.draggedItemId != 0 && snap.hovered.valid) {
+        target = snap.hovered;
+        effectiveItemId = snap.draggedItemId;
+        reason = "drag-hover";
+    }
+    // Priority 2: Hovering an EMPTY LOCKED slot -> immediately clear its lock even if another slot is selected!
+    else if (snap.hovered.valid && snap.hovered.itemId == 0 && isSlotLockedUi(snap.hovered)) {
+        target = snap.hovered;
+        effectiveItemId = 0;
+        reason = "hover-clear-empty";
+    }
+    // Priority 3: Actively selected/focused slot with an item -> lock/unlock the selected slot first!
+    else if (snap.selected.valid && snap.selected.itemId != 0) {
+        target = snap.selected;
+        effectiveItemId = snap.selected.itemId;
+        reason = "selected";
+    }
+    // Priority 4: Hovered slot fallback (locks occupied hovered slot or clears locked hovered slot; no-op on empty unlocked).
+    else if (snap.hovered.valid) {
+        target = snap.hovered;
+        effectiveItemId = snap.hovered.itemId;
+        reason = "hover";
+    }
+    // Priority 5: Selected empty locked slot fallback.
+    else if (snap.selected.valid && isSlotLockedUi(snap.selected)) {
+        target = snap.selected;
+        effectiveItemId = 0;
+        reason = "selected-clear-empty";
+    }
+
+    if (!target.valid) return;
+
+    auto tr = SlotStore::Instance().ToggleSlot(target.chunkId, target.slotIdx, effectiveItemId);
+    if (tr.changed) {
+        log::Info(
+            "SlotLock: %s slot %s via %s (chunk=%u idx=%u pinned=%u empty=%u)",
+            tr.nowLocked ? "LOCKED" : "UNLOCKED",
+            tr.persistentKey.c_str(),
+            reason,
+            target.chunkId,
+            static_cast<unsigned>(target.slotIdx),
+            tr.pinnedItemId,
+            target.itemId == 0 ? 1u : 0u
+        );
+    }
 }
 
 // Thread-local state for sortInventory (runs on simulation thread)
@@ -93,36 +189,46 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
     ItemSlotResult* res = g_origDoItemSlot(out, params, arg3, uiState);
 
     const uint64_t nowMs = NowQpcMs();
-    if (nowMs - g_lastHotkeyPollQpc >= 2) {
-        g_lastHotkeyPollQpc = nowMs;
-        if (g_hotkeyTracker.PollJustPressed()) {
-            g_pendingToggleQpc = nowMs;
+    // Detect start of a new UI frame (>2ms since the previous frame's first slot).
+    if (g_curFrame.startMs != 0 && (nowMs - g_curFrame.startMs) >= 2) {
+        g_lastCompleteFrame = g_curFrame;
+        g_curFrame = {};
+        g_curFrame.startMs = nowMs;
+    } else if (g_curFrame.startMs == 0) {
+        g_curFrame.startMs = nowMs;
+    }
+
+    if (uiState && g_curFrame.draggedItemId == 0) {
+        g_curFrame.draggedItemId = SafeReadDraggedItemId(uiState);
+    }
+
+    if (res && params && params->data) {
+        const uint32_t chunkId = params->data->chunkEntityId;
+        const uint8_t slotIdx = params->data->slotIndex;
+        const uint32_t itemId = params->data->itemId;
+        if (chunkId != 0 && slotIdx < 8) {
+            if (res->isMouseHovered || res->isMouseOver) {
+                g_curFrame.hovered = UiSlotRef{true, chunkId, slotIdx, itemId};
+            }
+            if (res->isFocused) {
+                g_curFrame.selected = UiSlotRef{true, chunkId, slotIdx, itemId};
+            }
         }
     }
 
-    if (g_pendingToggleQpc != 0 && (nowMs - g_pendingToggleQpc) <= 120) {
-        if (res && (res->isMouseHovered || res->isMouseOver) && params && params->data) {
-            const uint32_t chunkId = params->data->chunkEntityId;
-            const uint8_t slotIdx = params->data->slotIndex;
-            const uint32_t itemId = params->data->itemId;
-            if (chunkId != 0 && slotIdx < 8) {
-                g_pendingToggleQpc = 0;
-                auto tr = SlotStore::Instance().ToggleSlot(chunkId, slotIdx, itemId);
-                if (tr.changed) {
-                    log::Info(
-                        "SlotLock: %s slot %s (chunk=%u idx=%u pinned=%u empty=%u)",
-                        tr.nowLocked ? "LOCKED" : "UNLOCKED",
-                        tr.persistentKey.c_str(),
-                        chunkId,
-                        static_cast<unsigned>(slotIdx),
-                        tr.pinnedItemId,
-                        itemId == 0 ? 1u : 0u
-                    );
-                }
-            }
+    if (nowMs - g_lastHotkeyPollMs >= 2) {
+        g_lastHotkeyPollMs = nowMs;
+        if (g_hotkeyTracker.PollJustPressed()) {
+            // Use the most complete recent frame snapshot (prefer last finished frame if fresh <=150ms,
+            // merged with any current-frame observations already captured).
+            UiFrameSnapshot snap = (g_lastCompleteFrame.startMs != 0 && (nowMs - g_lastCompleteFrame.startMs) <= 150)
+                                       ? g_lastCompleteFrame
+                                       : g_curFrame;
+            if (g_curFrame.hovered.valid) snap.hovered = g_curFrame.hovered;
+            if (g_curFrame.selected.valid) snap.selected = g_curFrame.selected;
+            if (g_curFrame.draggedItemId != 0) snap.draggedItemId = g_curFrame.draggedItemId;
+            ExecuteSlotToggle(snap);
         }
-    } else if (g_pendingToggleQpc != 0) {
-        g_pendingToggleQpc = 0;
     }
 
     return res;

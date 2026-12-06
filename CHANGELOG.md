@@ -10,6 +10,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.5] - 2026-12-06
+
+### Added
+- **Drag-to-lock ("paint" locks):** While holding/dragging an item (LMB click/drag or split-drag), middle-clicking any hovered slot locks that slot to the dragged item (even if the hovered slot is empty), read directly from Enshrouded's `uiState` drag buffer (`+0x144` / `+0x184`).
+
+### Changed
+- **Unified middle-click targeting priority** (per-frame snapshot across all rendered slots):
+  1. **Dragging an item + hovering a slot** → locks/toggles the hovered slot to the dragged item.
+  2. **Hovering an empty locked slot** → immediately clears that hovered slot's lock without needing to select it first.
+  3. **Selected/focused slot containing an item** → prioritizes toggling the selected item slot even if the cursor moved off it or onto an unselected slot.
+  4. **Hovered slot fallback** → locks/unlocks the hovered slot when no occupied slot is selected (empty unlocked slots remain a safe no-op).
+
+---
+
 ## [0.1.4] - 2026-12-06
 
 ### Fixed

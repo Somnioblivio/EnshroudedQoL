@@ -257,36 +257,91 @@ bool SlotStore::IsSlotLocked(
     }
     ReleaseSRWLockShared(&lock_);
 
-    // Cache miss: resolve using world outside exclusive lock, then cache binding.
-    std::string pkey;
-    bool isPlayer = false;
-
-    // Snapshot candidate worlds under shared lock so we don't hold lock while calling into ECS.
+    // Cache miss: resolve using worlds in canonical order outside exclusive lock, then cache binding.
+    // IMPORTANT: Always check worlds_[0], worlds_[1], ... FIRST (same canonical order as ToggleSlot
+    // and LookupForUi), appending worldHint only if it is not already in worlds_. This guarantees
+    // UI and server inv-actions resolve identical persistent keys after a restart.
     uint8_t* candidates[kMaxWorlds + 1]{};
     size_t candCount = 0;
-    if (worldHint) candidates[candCount++] = worldHint;
+    bool hintSeen = (worldHint == nullptr);
     AcquireSRWLockShared(&lock_);
     for (uint8_t* w : worlds_) {
-        if (w && w != worldHint && candCount < kMaxWorlds + 1) {
+        if (w && candCount < kMaxWorlds + 1) {
             candidates[candCount++] = w;
+            if (w == worldHint) hintSeen = true;
         }
     }
     ReleaseSRWLockShared(&lock_);
+    if (!hintSeen && candCount < kMaxWorlds + 1) {
+        candidates[candCount++] = worldHint;
+    }
 
-    bool resolved = false;
-    for (size_t i = 0; i < candCount; ++i) {
-        auto id = ecs::ResolvePersistentSlot(
-            candidates[i], chunkEntityId, slotIndex, (candidates[i] == worldHint) ? playerEquipOpt : nullptr
+    struct ResolvedCand {
+        std::string key;
+        bool isPlayer = false;
+        uint8_t* world = nullptr;
+    };
+    ResolvedCand resolvedList[kMaxWorlds + 1]{};
+    size_t resolvedCount = 0;
+
+    // Try canonical primary world first.
+    if (candCount > 0) {
+        auto id0 = ecs::ResolvePersistentSlot(
+            candidates[0], chunkEntityId, slotIndex, (candidates[0] == worldHint) ? playerEquipOpt : nullptr
         );
-        if (id.valid) {
-            pkey = std::move(id.persistentKey);
-            isPlayer = id.isPlayer;
-            resolved = true;
-            break;
+        if (id0.valid) {
+            resolvedList[resolvedCount++] = ResolvedCand{std::move(id0.persistentKey), id0.isPlayer, candidates[0]};
         }
     }
 
-    if (!resolved) {
+    // Fast check: if canonical world already resolved to a known lock, no need to probe secondary worlds.
+    bool primaryIsLocked = false;
+    if (resolvedCount > 0) {
+        AcquireSRWLockShared(&lock_);
+        auto pit = persistentLocks_.find(resolvedList[0].key);
+        primaryIsLocked = (pit != persistentLocks_.end() && pit->second != 0);
+        ReleaseSRWLockShared(&lock_);
+    }
+
+    // If canonical world failed to resolve (e.g. out-of-range Magic Chest only loaded on server world)
+    // OR didn't match an existing lock, also check secondary candidate worlds so world registration
+    // order changes can never orphan a saved reservation.
+    if (!primaryIsLocked && candCount > 1) {
+        for (size_t i = 1; i < candCount; ++i) {
+            auto id = ecs::ResolvePersistentSlot(
+                candidates[i], chunkEntityId, slotIndex, (candidates[i] == worldHint) ? playerEquipOpt : nullptr
+            );
+            if (!id.valid) continue;
+
+            bool duplicate = false;
+            for (size_t j = 0; j < resolvedCount; ++j) {
+                if (resolvedList[j].key == id.persistentKey) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                if (resolvedCount > 0) {
+                    static bool s_loggedDivergence = false;
+                    if (!s_loggedDivergence) {
+                        s_loggedDivergence = true;
+                        log::Info(
+                            "SlotStore: world key divergence detected for chunk=%u idx=%u: world %p -> '%s' vs world %p -> '%s' (using canonical/locked match)",
+                            chunkEntityId,
+                            static_cast<unsigned>(slotIndex),
+                            resolvedList[0].world,
+                            resolvedList[0].key.c_str(),
+                            candidates[i],
+                            id.persistentKey.c_str()
+                        );
+                    }
+                }
+                resolvedList[resolvedCount++] = ResolvedCand{std::move(id.persistentKey), id.isPlayer, candidates[i]};
+            }
+        }
+    }
+
+    if (resolvedCount == 0) {
         // Fallback: check session-only runtime key if world couldn't resolve transform yet.
         char fallback[48];
         std::snprintf(fallback, sizeof(fallback), "runtime:%u:%u", chunkEntityId, static_cast<unsigned>(slotIndex));
@@ -302,12 +357,21 @@ bool SlotStore::IsSlotLocked(
     }
 
     AcquireSRWLockExclusive(&lock_);
-    runtimeBindings_[key] = CachedBinding{pkey, isPlayer};
-    auto pit = persistentLocks_.find(pkey);
+    size_t chosen = 0;
+    auto pit = persistentLocks_.end();
+    for (size_t i = 0; i < resolvedCount; ++i) {
+        auto found = persistentLocks_.find(resolvedList[i].key);
+        if (found != persistentLocks_.end() && found->second != 0) {
+            chosen = i;
+            pit = found;
+            break;
+        }
+    }
+    runtimeBindings_[key] = CachedBinding{resolvedList[chosen].key, resolvedList[chosen].isPlayer};
     bool locked = (pit != persistentLocks_.end() && pit->second != 0);
     if (locked) {
         if (outPinnedItemId) *outPinnedItemId = pit->second;
-        if (outIsPlayer) *outIsPlayer = isPlayer;
+        if (outIsPlayer) *outIsPlayer = resolvedList[chosen].isPlayer;
     }
     ReleaseSRWLockExclusive(&lock_);
     return locked;
@@ -321,7 +385,7 @@ ToggleResult SlotStore::ToggleSlot(uint32_t chunkEntityId, uint8_t slotIndex, ui
     ToggleResult res{};
     if (chunkEntityId == 0 || slotIndex >= 8) return res;
 
-    // Snapshot candidate worlds under shared lock.
+    // Snapshot candidate worlds under shared lock in canonical order.
     uint8_t* candidates[kMaxWorlds]{};
     size_t candCount = 0;
     AcquireSRWLockShared(&lock_);
@@ -332,12 +396,15 @@ ToggleResult SlotStore::ToggleSlot(uint32_t chunkEntityId, uint8_t slotIndex, ui
 
     std::string pkey;
     bool isPlayer = false;
+    std::vector<std::string> altKeys;
     for (size_t i = 0; i < candCount; ++i) {
         auto id = ecs::ResolvePersistentSlot(candidates[i], chunkEntityId, slotIndex, nullptr);
-        if (id.valid) {
+        if (!id.valid) continue;
+        if (pkey.empty()) {
             pkey = std::move(id.persistentKey);
             isPlayer = id.isPlayer;
-            break;
+        } else if (id.persistentKey != pkey) {
+            altKeys.push_back(std::move(id.persistentKey));
         }
     }
 
@@ -362,8 +429,17 @@ ToggleResult SlotStore::ToggleSlot(uint32_t chunkEntityId, uint8_t slotIndex, ui
     }
     runtimeBindings_[rkey] = CachedBinding{pkey, isPlayer};
 
-    // Check primary key, any previously cached key for this slot, and the runtime fallback key.
+    // Check primary key, any alternate world key, previously cached key, and runtime fallback key.
     auto it = persistentLocks_.find(pkey);
+    if (it == persistentLocks_.end()) {
+        for (const auto& ak : altKeys) {
+            auto ait = persistentLocks_.find(ak);
+            if (ait != persistentLocks_.end()) {
+                it = ait;
+                break;
+            }
+        }
+    }
     if (it == persistentLocks_.end() && !prevBoundKey.empty() && prevBoundKey != pkey) {
         it = persistentLocks_.find(prevBoundKey);
     }
@@ -378,6 +454,9 @@ ToggleResult SlotStore::ToggleSlot(uint32_t chunkEntityId, uint8_t slotIndex, ui
         persistentLocks_.erase(it);
         // Clean up any stale alias for the same slot as well.
         if (removedKey != pkey) persistentLocks_.erase(pkey);
+        for (const auto& ak : altKeys) {
+            if (ak != removedKey) persistentLocks_.erase(ak);
+        }
         if (removedKey != runtimeFallbackKey) persistentLocks_.erase(runtimeFallbackKey);
         if (!prevBoundKey.empty() && prevBoundKey != removedKey) persistentLocks_.erase(prevBoundKey);
         SaveUnlocked();

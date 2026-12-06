@@ -203,7 +203,10 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
         g_curFrame.drag = SafeReadDragInfo(uiState);
     }
 
-    if (res && params && params->data) {
+    // Ignore non-interactive doItemSlot calls (uiState == nullptr), such as recipe previews,
+    // tooltips, and especially the floating dragged-item preview rendered centered on the mouse
+    // cursor at the end of each frame (which otherwise overwrites cursorSlot with the drag source!).
+    if (uiState && res && params && params->data) {
         const uint32_t chunkId = params->data->chunkEntityId;
         const uint8_t slotIdx = params->data->slotIndex;
         const uint32_t itemId = params->data->itemId;
@@ -211,7 +214,12 @@ ItemSlotResult* Hook_DoItemSlot(ItemSlotResult* out, SlotParams* params, void* a
             if (g_hasUiCursor && res->rect[2] > 0.0f && res->rect[3] > 0.0f) {
                 if (g_uiCursorX >= res->rect[0] && g_uiCursorX < (res->rect[0] + res->rect[2]) &&
                     g_uiCursorY >= res->rect[1] && g_uiCursorY < (res->rect[1] + res->rect[3])) {
-                    g_curFrame.cursorSlot = UiSlotRef{true, chunkId, slotIdx, itemId};
+                    const bool isDragSource = (g_curFrame.drag.itemId != 0 &&
+                                               chunkId == g_curFrame.drag.srcChunkId &&
+                                               slotIdx == g_curFrame.drag.srcSlotIdx);
+                    if (!isDragSource || !g_curFrame.cursorSlot.valid) {
+                        g_curFrame.cursorSlot = UiSlotRef{true, chunkId, slotIdx, itemId};
+                    }
                 }
             }
             if (res->isMouseOver) {
@@ -292,6 +300,7 @@ void Hook_SortInventory(void* worldCtx, void* actionCtx) {
 }
 
 void FilterOutActionbarChunks(ChunkArray64& arr, const void* equip);
+bool ItemsMatchForLock(uint32_t pinnedId, uint32_t candidateId, void* itemRegistry);
 
 // Pre-sort consolidation: pulls matching items from UNLOCKED slots in the same inventory
 // into any empty or partial LOCKED slots reserved for that item before vanilla Sort runs.
@@ -319,13 +328,13 @@ void ConsolidateLockedSlotsForSort(void* tx, uint8_t* world, uint32_t sampleChun
 
     void* itemRegistry = TxItemRegistry(tx);
 
-    auto findUnlockedSourceSlot = [&](uint32_t itemId) -> uint64_t {
+    auto findUnlockedSourceSlot = [&](uint32_t pinnedItemId) -> uint64_t {
         for (uint64_t c = 0; c < chunks.count; ++c) {
             SlotEntry* slots = chunks.data[c].slots;
             if (!slots) continue;
             const uint32_t cid = chunks.data[c].chunkEntityId;
             for (uint8_t s = 0; s < 8; ++s) {
-                if (slots[s].itemId == itemId && slots[s].amount > 0) {
+                if (slots[s].amount > 0 && ItemsMatchForLock(pinnedItemId, slots[s].itemId, itemRegistry)) {
                     if (!SlotStore::Instance().IsSlotLocked(world, cid, s, nullptr, nullptr, equip)) {
                         return MakeSlotId(cid, s);
                     }
@@ -347,7 +356,7 @@ void ConsolidateLockedSlotsForSort(void* tx, uint8_t* world, uint32_t sampleChun
             }
 
             // Leave manually overridden (mismatched) items untouched.
-            if (slots[s].amount > 0 && slots[s].itemId != pinnedId) {
+            if (slots[s].amount > 0 && !ItemsMatchForLock(pinnedId, slots[s].itemId, itemRegistry)) {
                 continue;
             }
 
@@ -447,15 +456,28 @@ void FilterOutActionbarChunks(ChunkArray64& arr, const void* equip) {
     arr.count = writeIdx;
 }
 
+// Returns true when candidateId satisfies a slot locked to pinnedId.
+// Exact itemId equality covers all standard and durable (PIDE) items; Summoning Staff variants
+// swap itemId whenever the player selects a different survivor/villager, but every variant
+// uniquely shares keen::ItemFlag::IsNpc (bit 8 = 0x100 at ItemInfo+0x5DC).
+bool ItemsMatchForLock(uint32_t pinnedId, uint32_t candidateId, void* itemRegistry) {
+    if (pinnedId == 0 || candidateId == 0) return false;
+    if (pinnedId == candidateId) return true;
+    if (!itemRegistry || !g_fn.getItemInfo) return false;
+    const void* pinnedInfo = g_fn.getItemInfo(pinnedId, itemRegistry);
+    const void* candInfo = g_fn.getItemInfo(candidateId, itemRegistry);
+    return ItemInfoIsNpcSummoner(pinnedInfo) && ItemInfoIsNpcSummoner(candInfo);
+}
+
 bool IsTargetSlotCompatibleForAuto(
-    uint8_t* world, uint32_t chunkId, uint8_t slotIdx, uint32_t itemId, const void* targetEquipOpt
+    uint8_t* world, uint32_t chunkId, uint8_t slotIdx, uint32_t itemId, const void* targetEquipOpt, void* itemRegistry
 ) {
     if (!GetConfig().blockMismatchedAuto) return true;
     uint32_t pinnedId = 0;
     if (!SlotStore::Instance().IsSlotLocked(world, chunkId, slotIdx, &pinnedId, nullptr, targetEquipOpt)) {
         return true;
     }
-    return pinnedId == itemId;
+    return ItemsMatchForLock(pinnedId, itemId, itemRegistry);
 }
 
 // ============================================================================
@@ -511,13 +533,13 @@ TransferResult* DepositOrRefillImpl(
         return false;
     };
 
-    auto findMatchingSourceSlot = [&](uint32_t itemId) -> uint64_t {
+    auto findMatchingSourceSlot = [&](uint32_t targetItemId) -> uint64_t {
         for (uint64_t c = 0; c < sourceChunks.count; ++c) {
             SlotEntry* slots = sourceChunks.data[c].slots;
             if (!slots) continue;
             uint32_t cid = sourceChunks.data[c].chunkEntityId;
             for (uint8_t s = 0; s < 8; ++s) {
-                if (slots[s].itemId == itemId && slots[s].amount > 0) {
+                if (slots[s].amount > 0 && ItemsMatchForLock(targetItemId, slots[s].itemId, itemRegistry)) {
                     if (!isSourceSlotBlocked(cid, s)) {
                         return MakeSlotId(cid, s);
                     }
@@ -539,7 +561,7 @@ TransferResult* DepositOrRefillImpl(
             for (uint8_t s = 0; s < 8; ++s) {
                 uint32_t pinnedId = 0;
                 if (!SlotStore::Instance().IsSlotLocked(world, cid, s, &pinnedId, nullptr, targetEquip) ||
-                    pinnedId != itemId) {
+                    !ItemsMatchForLock(pinnedId, itemId, itemRegistry)) {
                     continue;
                 }
                 if (slots[s].amount == 0 ||
@@ -557,7 +579,7 @@ TransferResult* DepositOrRefillImpl(
                 uint32_t cid = targetChunks.data[c].chunkEntityId;
                 for (uint8_t s = 0; s < 8; ++s) {
                     if (slots[s].itemId == itemId && slots[s].amount > 0 && slots[s].amount < maxStack) {
-                        if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) {
+                        if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip, itemRegistry)) {
                             return MakeSlotId(cid, s);
                         }
                     }
@@ -572,7 +594,7 @@ TransferResult* DepositOrRefillImpl(
             uint32_t cid = targetChunks.data[c].chunkEntityId;
             for (uint8_t s = 0; s < 8; ++s) {
                 if (slots[s].amount == 0) {
-                    if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) {
+                    if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip, itemRegistry)) {
                         return MakeSlotId(cid, s);
                     }
                 }
@@ -602,7 +624,7 @@ TransferResult* DepositOrRefillImpl(
                 }
 
                 // Skip if player manually placed a different item here right now.
-                if (slots[s].amount > 0 && slots[s].itemId != pinnedId) {
+                if (slots[s].amount > 0 && !ItemsMatchForLock(pinnedId, slots[s].itemId, itemRegistry)) {
                     continue;
                 }
 
@@ -650,7 +672,7 @@ TransferResult* DepositOrRefillImpl(
             if (itemId == 0 || slots[s].amount == 0) continue;
 
             // If this slot is reserved for a DIFFERENT item (manual override), don't treat it as a match anchor.
-            if (!IsTargetSlotCompatibleForAuto(world, dstChunkId, s, itemId, targetEquip)) {
+            if (!IsTargetSlotCompatibleForAuto(world, dstChunkId, s, itemId, targetEquip, itemRegistry)) {
                 continue;
             }
 
@@ -788,7 +810,7 @@ TransferResult* AddItemToInventoryImpl(
         for (uint8_t s = 0; s < 8 && remaining > 0; ++s) {
             uint32_t pinnedId = 0;
             if (!SlotStore::Instance().IsSlotLocked(world, cid, s, &pinnedId, nullptr, targetEquip) ||
-                pinnedId != itemId) {
+                !ItemsMatchForLock(pinnedId, itemId, itemRegistry)) {
                 continue;
             }
             const bool isEmpty = g_fn.isSlotEmpty(&slots[s], itemRegistry);
@@ -805,7 +827,7 @@ TransferResult* AddItemToInventoryImpl(
         const uint8_t catFlags = (ItemInfoCategory(itemInfo) == 7) ? 0x08 : 0x0B;
         uint64_t specialSlot = g_fn.findSpecialSlot(tx, &span, targetEntityId, itemInfo, catFlags);
         if (!SlotIdIsNull(specialSlot) &&
-            IsTargetSlotCompatibleForAuto(world, SlotIdChunk(specialSlot), SlotIdIndex(specialSlot), itemId, targetEquip)) {
+            IsTargetSlotCompatibleForAuto(world, SlotIdChunk(specialSlot), SlotIdIndex(specialSlot), itemId, targetEquip, itemRegistry)) {
             if (!tryPutIntoSlot(specialSlot)) return out;
         }
     }
@@ -818,7 +840,7 @@ TransferResult* AddItemToInventoryImpl(
             const uint32_t cid = chunks.data[c].chunkEntityId;
             for (uint8_t s = 0; s < 8 && remaining > 0; ++s) {
                 if (slots[s].itemId == itemId && slots[s].amount > 0 && slots[s].amount < maxStack) {
-                    if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) continue;
+                    if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip, itemRegistry)) continue;
                     if (!tryPutIntoSlot(MakeSlotId(cid, s))) return out;
                 }
             }
@@ -831,7 +853,7 @@ TransferResult* AddItemToInventoryImpl(
         const uint8_t catFlags = (ItemInfoCategory(itemInfo) == 7) ? 0x00 : 0x03;
         uint64_t specialSlot = g_fn.findSpecialSlot(tx, &span, targetEntityId, itemInfo, catFlags);
         if (!SlotIdIsNull(specialSlot) &&
-            IsTargetSlotCompatibleForAuto(world, SlotIdChunk(specialSlot), SlotIdIndex(specialSlot), itemId, targetEquip)) {
+            IsTargetSlotCompatibleForAuto(world, SlotIdChunk(specialSlot), SlotIdIndex(specialSlot), itemId, targetEquip, itemRegistry)) {
             if (!tryPutIntoSlot(specialSlot)) return out;
         }
     }
@@ -844,7 +866,7 @@ TransferResult* AddItemToInventoryImpl(
             const uint32_t cid = chunks.data[c].chunkEntityId;
             for (uint8_t s = 0; s < 8 && remaining > 0; ++s) {
                 if (!g_fn.isSlotEmpty(&slots[s], itemRegistry)) continue;
-                if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) continue;
+                if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip, itemRegistry)) continue;
                 if (!tryPutIntoSlot(MakeSlotId(cid, s))) return out;
             }
         }
@@ -955,7 +977,7 @@ StatusResult* TransferAllImpl(
                                 for (uint8_t ts = 0; ts < 8; ++ts) {
                                     uint32_t pinnedId = 0;
                                     if (!SlotStore::Instance().IsSlotLocked(world, tcid, ts, &pinnedId, nullptr, targetEquip) ||
-                                        pinnedId != itemId) {
+                                        !ItemsMatchForLock(pinnedId, itemId, itemRegistry)) {
                                         continue;
                                     }
                                     if (dstSlots[ts].amount == 0 ||
@@ -974,7 +996,7 @@ StatusResult* TransferAllImpl(
                                     uint32_t tcid = targetChunks.data[tc].chunkEntityId;
                                     for (uint8_t ts = 0; ts < 8; ++ts) {
                                         if (dstSlots[ts].itemId == itemId && dstSlots[ts].amount > 0 && dstSlots[ts].amount < maxStack) {
-                                            if (IsTargetSlotCompatibleForAuto(world, tcid, ts, itemId, targetEquip)) {
+                                            if (IsTargetSlotCompatibleForAuto(world, tcid, ts, itemId, targetEquip, itemRegistry)) {
                                                 dstSlotId = MakeSlotId(tcid, ts);
                                                 break;
                                             }
@@ -1110,7 +1132,7 @@ StatusResult* QuickMoveImpl(
         for (uint8_t s = 0; s < 8 && srcEntry->amount > 0; ++s) {
             uint32_t pinnedId = 0;
             if (!SlotStore::Instance().IsSlotLocked(world, cid, s, &pinnedId, nullptr, targetEquip) ||
-                pinnedId != itemId) {
+                !ItemsMatchForLock(pinnedId, itemId, itemRegistry)) {
                 continue;
             }
             if (slots[s].amount == 0 || (slots[s].itemId == itemId && slots[s].amount < maxStack)) {
@@ -1133,12 +1155,12 @@ StatusResult* QuickMoveImpl(
         const uint32_t cid = targetChunks.data[c].chunkEntityId;
         for (uint8_t s = 0; s < 8 && srcEntry->amount > 0; ++s) {
             if (SlotIdIsNull(firstEmptySlot) && slots[s].amount == 0) {
-                if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) {
+                if (IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip, itemRegistry)) {
                     firstEmptySlot = MakeSlotId(cid, s);
                 }
             }
             if (slots[s].itemId == itemId && slots[s].amount > 0 && slots[s].amount < maxStack) {
-                if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip)) continue;
+                if (!IsTargetSlotCompatibleForAuto(world, cid, s, itemId, targetEquip, itemRegistry)) continue;
                 TransferResult step{};
                 g_fn.transferSlotToSlot(&step, tx, MakeSlotId(cid, s), sourceSlotId, 0);
                 if (step.status != 0) {

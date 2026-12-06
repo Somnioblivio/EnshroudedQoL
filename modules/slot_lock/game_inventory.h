@@ -231,8 +231,16 @@ inline uint8_t ItemInfoCategory(const void* itemInfo) {
     return itemInfo ? *(static_cast<const uint8_t*>(itemInfo) + 0xCC) : 0;
 }
 
+inline uint32_t ItemInfoFlags(const void* itemInfo) {
+    return itemInfo ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(itemInfo) + 0x5DC) : 0;
+}
+
 inline bool ItemInfoIsNonStackableFlag(const void* itemInfo) {
-    return itemInfo && ((*(static_cast<const uint8_t*>(itemInfo) + 0x5DC) & 0x02) != 0);
+    return (ItemInfoFlags(itemInfo) & 0x00000002u) != 0; // keen::ItemFlag::HasPIDE (bit 1)
+}
+
+inline bool ItemInfoIsNpcSummoner(const void* itemInfo) {
+    return (ItemInfoFlags(itemInfo) & 0x00000100u) != 0; // keen::ItemFlag::IsNpc (bit 8)
 }
 
 inline void* TxItemRegistry(void* tx) {

@@ -10,6 +10,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.9] - 2026-12-06
+
+### Fixed
+- **Post-restart slot lock persistence & phantom-lock bug (client vs. server ECS world key mismatch):** In solo worlds, UI calls (`ToggleSlot`, `LookupForUi`) resolved persistent keys via `worlds_[0]` (client world), while inv-action hooks (`Sort`, `Deposit`, `Refill`, `TransferAll`, `QuickMove`) previously prioritized `worldHint` (server world), which could resolve to a different key on cache miss and poison `runtimeBindings_`. `SlotStore::IsSlotLocked` and `ToggleSlot` now always use the same canonical world order (`worlds_[0]`, `worlds_[1]`, ..., then unseen `worldHint`) and check all active worlds for an existing saved lock so locked slots survive restarts cleanly without phantom locks.
+- **Drag-to-lock hitting the drag-source slot instead of the destination slot:** At the end of each frame during an LMB drag, Enshrouded renders the floating dragged-item preview directly under the cursor via `doItemSlot` with `uiState == nullptr` and `params->data` pointing at the drag-source slot, which overwrote `cursorSlot`. `Hook_DoItemSlot` now ignores non-interactive `uiState == nullptr` calls (and refuses to let a duplicate drag-source render overwrite a distinct destination slot), so drag-to-lock targets the exact destination slot under the mouse cursor.
+- **Summoning Staff variant matching across NPC targets:** Switching the Summoning Staff's selected survivor/villager swaps its `itemId` in the slot, previously breaking its lock on inv actions. Added `ItemsMatchForLock` using Enshrouded's native `keen::ItemFlag::IsNpc` bit (`0x100` at `ItemInfo + 0x5DC`) across all inv-action hooks so a locked Summoning Staff slot recognizes and pulls back the Summoning Staff regardless of which craftsman, assistant, or villager is currently selected.
+
+---
+
 ## [0.1.8] - 2026-12-06
 
 ### Fixed

@@ -10,6 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.1.3] - 2026-12-06
+
+### Fixed
+- **Sort (`T`) now commits when all unlocked items consolidate into locked slots (including single-stack inventories):** Previously, when pre-sort consolidation moved every unlocked stack into locked slots (e.g., 1 stack in a chest with an empty matching locked slot), vanilla `sortInventory` saw 0 remaining unlocked stacks and jumped to `txRollback` (`0x14041D430`), undoing the move. Added a `sortInventory` rollback call-site hook that calls `txCommit` (`0x140415110`) instead whenever consolidation moved items and no unlocked items remained.
+
+---
+
 ## [0.1.2] - 2026-12-06
 
 ### Fixed

@@ -76,6 +76,8 @@ def main():
     scoped_checks = [
         ("kPatSortTakeCall",              "kPatSortInventory",     0xB00, 20),
         ("kPatSortPutSlotKeyCall",        "kPatSortInventory",     0xB00, 20),
+        ("kPatCallSortRollback",          "kPatSortInventory",     0xB00, 7),
+        ("kPatCallSortCommit",            "kPatSortInventory",     0xB00, 7),
         ("kPatCallGetPlayerEquipInDeposit", "kPatDepositOrRefill", 0x200, 6),
         ("kPatCallIsSlotProtDeposit",     "kPatDepositOrRefill",   0x500, 6),
         ("kPatCallIsSlotProtTransferAll", "kPatTransferAll",       0x380, 6),

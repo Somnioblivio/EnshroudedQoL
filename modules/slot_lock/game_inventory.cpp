@@ -85,6 +85,17 @@ constexpr const char* kPatTakeItemAmount =
     "40 53 55 57 41 54 41 56 48 83 EC 60 48 8B F9 0F 57 C0 48 8D 4C 24 48 45 8B E1 0F 11 44 24 38 49";
 
 // Call-site extractors inside already-uniquely-matched functions (100% unambiguous!).
+// Inside sortInventory:
+//   +0x8CB: 48 8D 8D B0 0E 00 00 E8 ?? ?? ?? ?? EB 6E -> txRollback (0x14041D430)
+constexpr const char* kPatCallSortRollback =
+    "48 8D 8D B0 0E 00 00 E8 ?? ?? ?? ?? EB 6E";
+constexpr size_t kCallSortRollbackOffset = 7;
+
+//   +0x8F1: 48 8D 8D B0 0E 00 00 E8 ?? ?? ?? ?? 4D 85 ED -> txCommit (0x140415110)
+constexpr const char* kPatCallSortCommit =
+    "48 8D 8D B0 0E 00 00 E8 ?? ?? ?? ?? 4D 85 ED";
+constexpr size_t kCallSortCommitOffset = 7;
+
 // Inside depositOrRefill:
 //   +0x121: 49 8B 0F E8 ?? ?? ?? ?? 48 8B C8 48 89 44 24 58 -> getPlayerEquip
 constexpr const char* kPatCallGetPlayerEquipInDeposit =
@@ -186,12 +197,14 @@ bool ResolveGameFunctions(GameFunctions& out) {
     // Extract sortInventory's internal call sites and verify their targets.
     uint8_t* sortTakeMatch = scanner::FindUnique(out.sortInventory, out.sortInventory + 0xB00, kPatSortTakeCall);
     uint8_t* sortPutKeyMatch = scanner::FindUnique(out.sortInventory, out.sortInventory + 0xB00, kPatSortPutSlotKeyCall);
-    if (!sortTakeMatch || !sortPutKeyMatch) {
+    uint8_t* sortRollbackMatch = scanner::FindUnique(out.sortInventory, out.sortInventory + 0xB00, kPatCallSortRollback);
+    if (!sortTakeMatch || !sortPutKeyMatch || !sortRollbackMatch) {
         log::Error("SlotLock: failed to locate sortInventory internal call sites");
         return false;
     }
     out.sortTakeCallSite = sortTakeMatch + kSortTakeCallOffset;
     out.sortPutSlotKeyCallSite = sortPutKeyMatch + kSortPutSlotKeyCallOffset;
+    out.sortRollbackCallSite = sortRollbackMatch + kCallSortRollbackOffset;
 
     if (scanner::ResolveCallTarget(out.sortTakeCallSite) != reinterpret_cast<uint8_t*>(out.takeItemStack)) {
         log::Error("SlotLock: sortInventory take call target mismatch");
@@ -200,6 +213,12 @@ bool ResolveGameFunctions(GameFunctions& out) {
     out.makeSlotKey = reinterpret_cast<MakeSlotKeyFn>(scanner::ResolveCallTarget(out.sortPutSlotKeyCallSite));
     if (!out.makeSlotKey) {
         log::Error("SlotLock: sortInventory makeSlotKey target invalid");
+        return false;
+    }
+    out.txCommit = reinterpret_cast<TxFinishFn>(
+        ExtractCallInRange("txCommit", out.sortInventory, 0xB00, kPatCallSortCommit, kCallSortCommitOffset)
+    );
+    if (!out.txCommit) {
         return false;
     }
 

@@ -31,6 +31,7 @@ GetComponentFn               g_origGetComponent = nullptr;
 // Original targets for call-site redirects inside sortInventory
 TakeItemStackFn              g_origSortTakeItemStack = nullptr;
 MakeSlotKeyFn                g_origSortMakeSlotKey = nullptr;
+TxFinishFn                   g_origSortRollback = nullptr;
 
 // Passive ECS world observer cache (lock-free fast path for multiple worlds: client + server)
 std::atomic<uint8_t*> g_observedWorlds[4]{};
@@ -56,6 +57,8 @@ uint64_t NowQpcMs() {
 struct SortContext {
     bool active = false;
     bool consolidated = false;
+    bool movedDuringConsolidation = false;
+    bool tookAnyUnlocked = false;
     uint8_t* world = nullptr;
     std::vector<uint64_t> unlockedSlots;
     size_t putCursor = 0;
@@ -247,6 +250,7 @@ void ConsolidateLockedSlotsForSort(void* tx, uint8_t* world, uint32_t sampleChun
                 TransferResult step{};
                 g_fn.transferSlotToSlot(&step, tx, dstSlotId, srcSlotId, 0);
                 if (step.status != 0 || step.count == 0) break;
+                g_sortCtx.movedDuringConsolidation = true;
             }
         }
     }
@@ -285,9 +289,24 @@ TakeStackResult* Hook_SortTakeItemStack(TakeStackResult* out, void* tx, uint64_t
         }
 
         g_sortCtx.unlockedSlots.push_back(slotId);
+        TakeStackResult* res = g_origSortTakeItemStack(out, tx, slotId, mode, flag);
+        if (res && res->status == 0 && res->amount > 0) {
+            g_sortCtx.tookAnyUnlocked = true;
+        }
+        return res;
     }
 
     return g_origSortTakeItemStack(out, tx, slotId, mode, flag);
+}
+
+void Hook_SortRollback(void* tx) {
+    // If pre-sort consolidation moved every item into locked slots, vanilla sortInventory sees
+    // takenStacks.count == 0 and tries to roll back the transaction; commit our consolidation instead!
+    if (g_sortCtx.active && g_sortCtx.movedDuringConsolidation && !g_sortCtx.tookAnyUnlocked && g_fn.txCommit) {
+        g_fn.txCommit(tx);
+        return;
+    }
+    g_origSortRollback(tx);
 }
 
 uint64_t Hook_SortMakeSlotKey(uint32_t chunkEntityId, uint8_t slotIndex) {
@@ -1071,13 +1090,14 @@ bool InstallSlotLockHooks(const input::Hotkey& hotkey) {
 
     ok &= hooks::RedirectCallSite(g_fn.sortTakeCallSite,       reinterpret_cast<void*>(&Hook_SortTakeItemStack), reinterpret_cast<void**>(&g_origSortTakeItemStack));
     ok &= hooks::RedirectCallSite(g_fn.sortPutSlotKeyCallSite, reinterpret_cast<void*>(&Hook_SortMakeSlotKey),   reinterpret_cast<void**>(&g_origSortMakeSlotKey));
+    ok &= hooks::RedirectCallSite(g_fn.sortRollbackCallSite,   reinterpret_cast<void*>(&Hook_SortRollback),      reinterpret_cast<void**>(&g_origSortRollback));
 
     if (!ok) {
         log::Error("SlotLock: sortInventory call-site redirection failed");
         return false;
     }
 
-    log::Info("SlotLock: all 8 detours + 2 sort call-site hooks installed cleanly");
+    log::Info("SlotLock: all 8 detours + 3 sort call-site hooks installed cleanly");
     return true;
 }
 

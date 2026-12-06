@@ -131,6 +131,7 @@ using DoItemSlotMainContentFn = void (*)(SlotParams* params, void* visualState, 
 using SortInventoryFn = void (*)(void* worldCtx, void* actionCtx);
 using TakeItemStackFn = TakeStackResult* (*)(TakeStackResult* out, void* tx, uint64_t slotId, uint32_t mode, uint8_t flag);
 using MakeSlotKeyFn = uint64_t (*)(uint32_t chunkEntityId, uint8_t slotIndex);
+using TxFinishFn = void (*)(void* tx);
 
 using DepositOrRefillFn = TransferResult* (*)(
     TransferResult* out, void* tx, uint32_t targetEntityId, uint32_t sourceEntityId, void* depositedSet
@@ -179,6 +180,7 @@ struct GameFunctions {
     uint8_t* sortInventory = nullptr;
     uint8_t* sortTakeCallSite = nullptr;
     uint8_t* sortPutSlotKeyCallSite = nullptr;
+    uint8_t* sortRollbackCallSite = nullptr;
     uint8_t* depositOrRefill = nullptr;
     uint8_t* transferAll = nullptr;
     uint8_t* addItemToInventory = nullptr;
@@ -206,6 +208,7 @@ struct GameFunctions {
     GetSlotTransferAmountFn getSlotTransferAmount = nullptr;
     TakeItemStackFn takeItemStack = nullptr;
     MakeSlotKeyFn makeSlotKey = nullptr;
+    TxFinishFn txCommit = nullptr;
 };
 
 bool ResolveGameFunctions(GameFunctions& out);

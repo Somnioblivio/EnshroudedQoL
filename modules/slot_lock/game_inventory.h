@@ -256,6 +256,19 @@ inline bool ItemInfoIsNpcSummoner(const void* itemInfo) {
     return (ItemInfoFlags(itemInfo) & 0x00000100u) != 0; // keen::ItemFlag::IsNpc (bit 8)
 }
 
+// Enshrouded's 5 mode-switching tools swap itemId when changing shape, AoE size, logic mode,
+// or NPC target, while preserving their dedicated keen::ItemFlag bit (verified at 0x1404933B0):
+//   bit 3 (0x008): IsBlueprint               (Construction Hammer)
+//   bit 4 (0x010): IsBuildingOvergrowthTool  (Overgrowth Tool)
+//   bit 5 (0x020): IsBuildingDecayTool       (Decay Tool)
+//   bit 6 (0x040): IsBuildingScrewdriverTool (Logic / Screwdriver Tool)
+//   bit 8 (0x100): IsNpc                     (Summoning Staff)
+// (Bit 7 IsTerraformer is intentionally excluded so distinct Rake tiers stay separate.)
+inline uint32_t ItemInfoModeSwitchToolGroup(const void* itemInfo) {
+    constexpr uint32_t kModeSwitchToolMask = 0x00000178u;
+    return ItemInfoFlags(itemInfo) & kModeSwitchToolMask;
+}
+
 // keen::ItemInfo::equipment (+0x104) -> EquipmentSetup::placedEntity (+0x2C0) = ItemInfo + 0x3C4 (16-byte GUID).
 inline bool ItemInfoPlacedEntityIsNull(const void* itemInfo) {
     if (!itemInfo) return false;

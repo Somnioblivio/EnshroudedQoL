@@ -580,16 +580,20 @@ void FilterOutActionbarChunks(ChunkArray64& arr, const void* equip) {
 }
 
 // Returns true when candidateId satisfies a slot locked to pinnedId.
-// Exact itemId equality covers all standard and durable (PIDE) items; Summoning Staff variants
-// swap itemId whenever the player selects a different survivor/villager, but every variant
-// uniquely shares keen::ItemFlag::IsNpc (bit 8 = 0x100 at ItemInfo+0x5DC).
+// Exact itemId equality covers all standard and durable (PIDE) items; Enshrouded's 5 mode-switching
+// tools (Construction Hammer, Overgrowth Tool, Decay Tool, Logic/Screwdriver Tool, Summoning Staff)
+// swap itemId when changing AoE size/shape/mode/NPC, while preserving their dedicated ItemFlag bit.
 bool ItemsMatchForLock(uint32_t pinnedId, uint32_t candidateId, void* itemRegistry) {
     if (pinnedId == 0 || candidateId == 0) return false;
     if (pinnedId == candidateId) return true;
     if (!itemRegistry || !g_fn.getItemInfo) return false;
     const void* pinnedInfo = g_fn.getItemInfo(pinnedId, itemRegistry);
     const void* candInfo = g_fn.getItemInfo(candidateId, itemRegistry);
-    return ItemInfoIsNpcSummoner(pinnedInfo) && ItemInfoIsNpcSummoner(candInfo);
+    if (!pinnedInfo || !candInfo) return false;
+    if (ItemInfoMaxStack(pinnedInfo) != 1 || ItemInfoMaxStack(candInfo) != 1) return false;
+    const uint32_t pinnedGroup = ItemInfoModeSwitchToolGroup(pinnedInfo);
+    const uint32_t candGroup = ItemInfoModeSwitchToolGroup(candInfo);
+    return pinnedGroup != 0 && pinnedGroup == candGroup;
 }
 
 bool IsTargetSlotCompatibleForAuto(

@@ -6,7 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ---
 
 ## [Unreleased]
-- See [ROADMAP.md](ROADMAP.md) for planned features (modifier-key row/column/inventory batch locking, multi-world scoping, dedicated server support, additional QoL modules).
+- See [ROADMAP.md](ROADMAP.md) for planned features (modifier-key row/column/inventory batch locking, crafting UI QoL, multi-world scoping, dedicated server support, additional QoL modules).
+
+---
+
+## [0.1.12] - 2026-12-06
+
+### Fixed
+- **Overgrowth Tool, Decay Tool, and all other mode-switching tools now stay matched to their locked slots across mode/AoE changes:** Generalized `ItemsMatchForLock` to cover all 5 of Enshrouded's native mode-switching tool flags (verified in `0x1404933B0`): `IsBlueprint` (`0x008`, Construction Hammer), `IsBuildingOvergrowthTool` (`0x010`, Overgrowth Tool), `IsBuildingDecayTool` (`0x020`, Decay Tool), `IsBuildingScrewdriverTool` (`0x040`, Logic/Screwdriver Tool), and `IsNpc` (`0x100`, Summoning Staff) — keeping each tool family strictly distinct while ignoring `IsTerraformer` so different Rake tiers stay separate.
 
 ---
 
